@@ -12,6 +12,13 @@
 #include "ruby/re.h"
 #include "ruby/encoding.h"
 
+#ifndef HAVE_RB_LEN_T
+typedef long rb_len_t;
+# define LEN2NUM LONG2NUM
+# define NUM2LEN NUM2LONG
+# define PRIdLEN "ld"
+#endif
+
 #ifdef RUBY_EXTCONF_H
 #  include RUBY_EXTCONF_H
 #endif
@@ -51,8 +58,8 @@ struct strscanner
     VALUE str;
 
     /* scan pointers */
-    long prev;   /* legal only when MATCHED_P(s) */
-    long curr;   /* always legal */
+    rb_len_t prev;   /* legal only when MATCHED_P(s) */
+    rb_len_t curr;   /* always legal */
 
     /* the regexp register; legal only when MATCHED_P(s) */
     struct re_registers regs;
@@ -79,7 +86,7 @@ struct strscanner
 #define CURPTR(s) (S_PBEG(s) + (s)->curr)
 #define S_RESTLEN(s) (S_LEN(s) - (s)->curr)
 
-#define EOS_P(s) ((s)->curr >= RSTRING_LEN(p->str))
+#define EOS_P(s) ((s)->curr >= RSTRING_LEN((s)->str))
 
 #define GET_SCANNER(obj,var) do {\
     (var) = check_strscan(obj);\
@@ -90,9 +97,9 @@ struct strscanner
                             Function Prototypes
    ======================================================================= */
 
-static inline long minl _((const long n, const long x));
-static VALUE extract_range _((struct strscanner *p, long beg_i, long end_i));
-static VALUE extract_beg_len _((struct strscanner *p, long beg_i, long len));
+static inline rb_len_t minl _((const rb_len_t n, const rb_len_t x));
+static VALUE extract_range _((struct strscanner *p, rb_len_t beg_i, rb_len_t end_i));
+static VALUE extract_beg_len _((struct strscanner *p, rb_len_t beg_i, rb_len_t len));
 
 static struct strscanner *check_strscan _((VALUE obj));
 static void strscan_mark _((void *p));
@@ -149,21 +156,21 @@ static VALUE inspect2 _((struct strscanner *p));
    ======================================================================= */
 
 static VALUE
-str_new(struct strscanner *p, const char *ptr, long len)
+str_new(struct strscanner *p, const char *ptr, rb_len_t len)
 {
     VALUE str = rb_str_new(ptr, len);
     rb_enc_copy(str, p->str);
     return str;
 }
 
-static inline long
-minl(const long x, const long y)
+static inline rb_len_t
+minl(const rb_len_t x, const rb_len_t y)
 {
     return (x < y) ? x : y;
 }
 
 static VALUE
-extract_range(struct strscanner *p, long beg_i, long end_i)
+extract_range(struct strscanner *p, rb_len_t beg_i, rb_len_t end_i)
 {
     if (beg_i > S_LEN(p)) return Qnil;
     end_i = minl(end_i, S_LEN(p));
@@ -171,7 +178,7 @@ extract_range(struct strscanner *p, long beg_i, long end_i)
 }
 
 static VALUE
-extract_beg_len(struct strscanner *p, long beg_i, long len)
+extract_beg_len(struct strscanner *p, rb_len_t beg_i, rb_len_t len)
 {
     if (beg_i > S_LEN(p)) return Qnil;
     len = minl(len, S_LEN(p) - beg_i);
@@ -238,6 +245,10 @@ strscan_memsize(const void *ptr)
     return size;
 }
 
+#ifndef RUBY_TYPED_THREAD_SAFE_FREE
+#define RUBY_TYPED_THREAD_SAFE_FREE RUBY_TYPED_FREE_IMMEDIATELY
+#endif
+
 static const rb_data_type_t strscanner_type = {
     .wrap_struct_name = "StringScanner",
     .function = {
@@ -248,7 +259,7 @@ static const rb_data_type_t strscanner_type = {
         .dcompact = strscan_compact,
 #endif
     },
-    .flags = RUBY_TYPED_FREE_IMMEDIATELY | RUBY_TYPED_WB_PROTECTED | RUBY_TYPED_EMBEDDABLE
+    .flags = RUBY_TYPED_THREAD_SAFE_FREE | RUBY_TYPED_WB_PROTECTED | RUBY_TYPED_EMBEDDABLE
 };
 
 static VALUE
@@ -554,7 +565,7 @@ strscan_get_pos(VALUE self)
     struct strscanner *p;
 
     GET_SCANNER(self, p);
-    return LONG2NUM(p->curr);
+    return LEN2NUM(p->curr);
 }
 
 /*
@@ -569,10 +580,12 @@ static VALUE
 strscan_get_charpos(VALUE self)
 {
     struct strscanner *p;
+    const char *s;
 
     GET_SCANNER(self, p);
 
-    return LONG2NUM(rb_enc_strlen(S_PBEG(p), CURPTR(p), rb_enc_get(p->str)));
+    s = EOS_P(p) ? S_PEND(p) : CURPTR(p);
+    return LEN2NUM(rb_enc_strlen(S_PBEG(p), s, rb_enc_get(p->str)));
 }
 
 /*
@@ -588,15 +601,15 @@ static VALUE
 strscan_set_pos(VALUE self, VALUE v)
 {
     struct strscanner *p;
-    long i;
+    rb_len_t i;
 
     GET_SCANNER(self, p);
-    i = NUM2LONG(v);
+    i = NUM2LEN(v);
     if (i < 0) i += S_LEN(p);
     if (i < 0) rb_raise(rb_eRangeError, "index out of range");
     if (i > S_LEN(p)) rb_raise(rb_eRangeError, "index out of range");
     p->curr = i;
-    return LONG2NUM(i);
+    return LEN2NUM(i);
 }
 
 static inline UChar *
@@ -611,13 +624,24 @@ match_target(struct strscanner *p)
     }
 }
 
+static inline bool
+curr_char_head_p(struct strscanner *p)
+{
+    const char *pbeg = S_PBEG(p);
+    const char *curr = CURPTR(p);
+
+    if (curr == pbeg) return true;
+    return rb_enc_left_char_head(pbeg, curr, S_PEND(p),
+                                 rb_enc_get(p->str)) == curr;
+}
+
 static inline void
 set_registers(struct strscanner *p, size_t pos, size_t length)
 {
     const int at = 0;
     OnigRegion *regs = &(p->regs);
     onig_region_clear(regs);
-    if (onig_region_set(regs, at, 0, 0)) return;
+    if (onig_region_resize(regs, at + 1) != 0) return;
     if (p->fixed_anchor_p) {
         regs->beg[at] = pos + p->curr;
         regs->end[at] = pos + p->curr + length;
@@ -641,7 +665,7 @@ succ(struct strscanner *p)
     }
 }
 
-static inline long
+static inline rb_len_t
 last_match_length(struct strscanner *p)
 {
     if (p->fixed_anchor_p) {
@@ -653,8 +677,8 @@ last_match_length(struct strscanner *p)
     }
 }
 
-static inline long
-adjust_register_position(struct strscanner *p, long position)
+static inline rb_len_t
+adjust_register_position(struct strscanner *p, rb_len_t position)
 {
     if (p->fixed_anchor_p) {
         return position;
@@ -747,6 +771,10 @@ strscan_do_scan(VALUE self, VALUE pattern, int succptr, int getstr, int headonly
         return Qnil;
     }
 
+    if (!curr_char_head_p(p)) {
+        return Qnil;
+    }
+
     if (RB_TYPE_P(pattern, T_REGEXP)) {
         OnigPosition ret;
         RB_OBJ_WRITE(self, &p->regex, pattern);
@@ -777,8 +805,8 @@ strscan_do_scan(VALUE self, VALUE pattern, int succptr, int getstr, int headonly
         }
         else {
             rb_encoding *enc = rb_enc_check(p->str, pattern);
-            long pos = rb_memsearch(RSTRING_PTR(pattern), RSTRING_LEN(pattern),
-                                    CURPTR(p), S_RESTLEN(p), enc);
+            rb_len_t pos = rb_memsearch(RSTRING_PTR(pattern), RSTRING_LEN(pattern),
+                                        CURPTR(p), S_RESTLEN(p), enc);
             if (pos == -1) {
                 return Qnil;
             }
@@ -793,12 +821,12 @@ strscan_do_scan(VALUE self, VALUE pattern, int succptr, int getstr, int headonly
         succ(p);
     }
     {
-        const long length = last_match_length(p);
+        const rb_len_t length = last_match_length(p);
         if (getstr) {
             return extract_beg_len(p, p->prev, length);
         }
         else {
-            return INT2FIX(length);
+            return LEN2NUM(length);
         }
     }
 }
@@ -1162,11 +1190,16 @@ static void
 adjust_registers_to_matched(struct strscanner *p)
 {
     onig_region_clear(&(p->regs));
+    if (onig_region_resize(&(p->regs), 1) != 0) return;
     if (p->fixed_anchor_p) {
-        onig_region_set(&(p->regs), 0, (int)p->prev, (int)p->curr);
+        /* Store absolute positions without narrowing them to int: scan
+         * positions can exceed INT_MAX (64-bit builds). */
+        p->regs.beg[0] = p->prev;
+        p->regs.end[0] = p->curr;
     }
     else {
-        onig_region_set(&(p->regs), 0, 0, (int)(p->curr - p->prev));
+        p->regs.beg[0] = 0;
+        p->regs.end[0] = p->curr - p->prev;
     }
 }
 
@@ -1182,7 +1215,7 @@ static VALUE
 strscan_getch(VALUE self)
 {
     struct strscanner *p;
-    long len;
+    rb_len_t len;
 
     GET_SCANNER(self, p);
     CLEAR_MATCH_STATUS(p);
@@ -1296,11 +1329,11 @@ static VALUE
 strscan_peek(VALUE self, VALUE vlen)
 {
     struct strscanner *p;
-    long len;
+    rb_len_t len;
 
     GET_SCANNER(self, p);
 
-    len = NUM2LONG(vlen);
+    len = NUM2LEN(vlen);
     if (EOS_P(p))
         return str_new(p, "", 0);
 
@@ -1309,7 +1342,7 @@ strscan_peek(VALUE self, VALUE vlen)
 }
 
 static VALUE
-strscan_parse_integer(struct strscanner *p, int base, long len)
+strscan_parse_integer(struct strscanner *p, int base, rb_len_t len)
 {
     VALUE buffer_v, integer;
 
@@ -1351,7 +1384,7 @@ static VALUE
 strscan_scan_base10_integer(VALUE self)
 {
     char *ptr;
-    long len = 0, remaining_len;
+    rb_len_t len = 0, remaining_len;
     struct strscanner *p;
 
     GET_SCANNER(self, p);
@@ -1389,7 +1422,7 @@ static VALUE
 strscan_scan_base16_integer(VALUE self)
 {
     char *ptr;
-    long len = 0, remaining_len;
+    rb_len_t len = 0, remaining_len;
     struct strscanner *p;
 
     GET_SCANNER(self, p);
@@ -1667,10 +1700,14 @@ static VALUE
 strscan_matched_size(VALUE self)
 {
     struct strscanner *p;
+    rb_len_t beg, end;
 
     GET_SCANNER(self, p);
     if (! MATCHED_P(p)) return Qnil;
-    return LONG2NUM(p->regs.end[0] - p->regs.beg[0]);
+    beg = adjust_register_position(p, p->regs.beg[0]);
+    if (beg > S_LEN(p)) return Qnil;
+    end = minl(adjust_register_position(p, p->regs.end[0]), S_LEN(p));
+    return LEN2NUM(end - beg);
 }
 
 static int
@@ -1699,6 +1736,7 @@ static long
 resolve_capture_index(struct strscanner *p, VALUE specifier)
 {
     const char *name;
+    rb_len_t len;
     long i;
     if (! MATCHED_P(p)) return -1;
     switch (TYPE(specifier)) {
@@ -1706,8 +1744,8 @@ resolve_capture_index(struct strscanner *p, VALUE specifier)
             specifier = rb_sym2str(specifier);
             /* fall through */
         case T_STRING:
-            RSTRING_GETMEM(specifier, name, i);
-            i = name_to_backref_number(&(p->regs), p->regex, name, name + i,
+            RSTRING_GETMEM(specifier, name, len);
+            i = name_to_backref_number(&(p->regs), p->regex, name, name + len,
                                        rb_enc_get(specifier));
             break;
         default:
@@ -1843,7 +1881,7 @@ strscan_integer_at(int argc, VALUE *argv, VALUE self)
 {
     struct strscanner *p;
     long i;
-    long beg, end, len;
+    rb_len_t beg, end, len;
     const char *ptr;
     VALUE rb_specifier;
     VALUE rb_base;
@@ -1858,8 +1896,13 @@ strscan_integer_at(int argc, VALUE *argv, VALUE self)
         return Qnil;
 
     beg = adjust_register_position(p, p->regs.beg[i]);
+    if (beg > S_LEN(p))
+        return Qnil;
     end = adjust_register_position(p, p->regs.end[i]);
+    end = minl(end, S_LEN(p));
     len = end - beg;
+    if (len == 0)
+        return Qnil;
     ptr = S_PBEG(p) + beg;
 #ifdef HAVE_RB_INT_PARSE_CSTR
     {
@@ -2141,14 +2184,14 @@ static VALUE
 strscan_rest_size(VALUE self)
 {
     struct strscanner *p;
-    long i;
+    rb_len_t i;
 
     GET_SCANNER(self, p);
     if (EOS_P(p)) {
         return INT2FIX(0);
     }
     i = S_RESTLEN(p);
-    return INT2FIX(i);
+    return LEN2NUM(i);
 }
 
 #define INSPECT_LENGTH 5
@@ -2205,7 +2248,7 @@ strscan_inspect(VALUE self)
     }
     if (p->curr == 0) {
 	b = inspect2(p);
-	a = rb_sprintf("#<%"PRIsVALUE" %ld/%ld @ %"PRIsVALUE">",
+	a = rb_sprintf("#<%"PRIsVALUE" %"PRIdLEN"/%"PRIdLEN" @ %"PRIsVALUE">",
 		       rb_obj_class(self),
 		       p->curr, S_LEN(p),
 		       b);
@@ -2213,7 +2256,7 @@ strscan_inspect(VALUE self)
     }
     a = inspect1(p);
     b = inspect2(p);
-    a = rb_sprintf("#<%"PRIsVALUE" %ld/%ld %"PRIsVALUE" @ %"PRIsVALUE">",
+    a = rb_sprintf("#<%"PRIsVALUE" %"PRIdLEN"/%"PRIdLEN" %"PRIsVALUE" @ %"PRIsVALUE">",
 		   rb_obj_class(self),
 		   p->curr, S_LEN(p),
 		   a, b);
@@ -2224,7 +2267,7 @@ static VALUE
 inspect1(struct strscanner *p)
 {
     VALUE str;
-    long len;
+    rb_len_t len;
 
     if (p->curr == 0) return rb_str_new2("");
     if (p->curr > INSPECT_LENGTH) {
@@ -2243,7 +2286,7 @@ static VALUE
 inspect2(struct strscanner *p)
 {
     VALUE str;
-    long len;
+    rb_len_t len;
 
     if (EOS_P(p)) return rb_str_new2("");
     len = S_RESTLEN(p);
@@ -2373,7 +2416,6 @@ Init_strscan(void)
 #endif
 
 #undef rb_intern
-    ID id_scanerr = rb_intern("ScanError");
     VALUE tmp;
 
     usascii_encindex = rb_usascii_encindex();
@@ -2382,17 +2424,9 @@ Init_strscan(void)
 
     StringScanner = rb_define_class("StringScanner", rb_cObject);
     ScanError = rb_define_class_under(StringScanner, "Error", rb_eStandardError);
-    if (!rb_const_defined(rb_cObject, id_scanerr)) {
-	rb_const_set(rb_cObject, id_scanerr, ScanError);
-	rb_deprecate_constant(rb_cObject, "ScanError");
-    }
     tmp = rb_str_new2(STRSCAN_VERSION);
     rb_obj_freeze(tmp);
     rb_const_set(StringScanner, rb_intern("Version"), tmp);
-    tmp = rb_str_new2("$Id$");
-    rb_obj_freeze(tmp);
-    rb_const_set(StringScanner, rb_intern("Id"), tmp);
-    rb_deprecate_constant(StringScanner, "Id");
 
     rb_define_alloc_func(StringScanner, strscan_s_allocate);
     rb_define_private_method(StringScanner, "initialize", strscan_initialize, -1);

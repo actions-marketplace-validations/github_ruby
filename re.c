@@ -32,6 +32,39 @@
 #include "ruby/util.h"
 #include "ractor_core.h"
 
+struct RRegexp_and_re_pattern_buffer {
+    struct RRegexp re;
+    struct re_pattern_buffer pattern; /* a.k.a. OnigRegexType, defined in onigmo.h */
+};
+
+/* Flags of RRegexp
+ *
+ * 4:     KCODE_FIXED
+ *            The regexp has "fixed encoding", meaning it can't be match against any ASCII-compatible string.
+ * 5:     RREGEXP_INITIALIZED
+ *            The regexp has been fully initialized and can be used.
+ * 6:     REG_ENCODING_NONE
+ *            The regexp has no encoding. Means the `n` modifier was used.
+ * 10-16: ENCODING
+ *            Stores the encoding of the regexp.
+ */
+
+#define KCODE_FIXED FL_USER4
+#define REG_ENCODING_NONE FL_USER6
+
+/* Flags of RMatch
+ *
+ * 0:     MATCH_BUSY
+ *            The match is currently in use or may have escaped and can no longer be recycled.
+ * 1:     RMATCH_ONIG
+ *            TBD.
+ * 2:     RMATCH_OFFSETS_EXTERNAL
+ *            The match layout isn't fully embedded, offsets are stored in an external buffer,
+ *            which will need to be freed during sweep.
+ */
+
+#define MATCH_BUSY FL_USER0
+
 VALUE rb_eRegexpError, rb_eRegexpTimeoutError;
 
 typedef char onig_errmsg_buffer[ONIG_MAX_ERROR_MESSAGE_LEN];
@@ -92,7 +125,7 @@ static const char casetable[] = {
 rb_hrtime_t rb_reg_match_time_limit = 0;
 
 int
-rb_memcicmp(const void *x, const void *y, long len)
+rb_memcicmp(const void *x, const void *y, rb_len_t len)
 {
     const unsigned char *p1 = x, *p2 = y;
     int tmp;
@@ -105,8 +138,8 @@ rb_memcicmp(const void *x, const void *y, long len)
 }
 
 #if defined(HAVE_MEMMEM) && !defined(__APPLE__)
-static inline long
-rb_memsearch_ss(const unsigned char *xs, long m, const unsigned char *ys, long n)
+static inline rb_len_t
+rb_memsearch_ss(const unsigned char *xs, rb_len_t m, const unsigned char *ys, rb_len_t n)
 {
     const unsigned char *y;
 
@@ -116,8 +149,8 @@ rb_memsearch_ss(const unsigned char *xs, long m, const unsigned char *ys, long n
         return -1;
 }
 #else
-static inline long
-rb_memsearch_ss(const unsigned char *xs, long m, const unsigned char *ys, long n)
+static inline rb_len_t
+rb_memsearch_ss(const unsigned char *xs, rb_len_t m, const unsigned char *ys, rb_len_t n)
 {
     const unsigned char *x = xs, *xe = xs + m;
     const unsigned char *y = ys, *ye = ys + n;
@@ -150,8 +183,8 @@ rb_memsearch_ss(const unsigned char *xs, long m, const unsigned char *ys, long n
 }
 #endif
 
-static inline long
-rb_memsearch_qs(const unsigned char *xs, long m, const unsigned char *ys, long n)
+static inline rb_len_t
+rb_memsearch_qs(const unsigned char *xs, rb_len_t m, const unsigned char *ys, rb_len_t n)
 {
     const unsigned char *x = xs, *xe = xs + m;
     const unsigned char *y = ys;
@@ -202,8 +235,8 @@ rb_memsearch_qs_utf8_hash(const unsigned char *x)
     return (unsigned char)h;
 }
 
-static inline long
-rb_memsearch_qs_utf8(const unsigned char *xs, long m, const unsigned char *ys, long n)
+static inline rb_len_t
+rb_memsearch_qs_utf8(const unsigned char *xs, rb_len_t m, const unsigned char *ys, rb_len_t n)
 {
     const unsigned char *x = xs, *xe = xs + m;
     const unsigned char *y = ys;
@@ -224,8 +257,8 @@ rb_memsearch_qs_utf8(const unsigned char *xs, long m, const unsigned char *ys, l
     return -1;
 }
 
-static inline long
-rb_memsearch_with_char_size(const unsigned char *xs, long m, const unsigned char *ys, long n, int char_size)
+static inline rb_len_t
+rb_memsearch_with_char_size(const unsigned char *xs, rb_len_t m, const unsigned char *ys, rb_len_t n, int char_size)
 {
     const unsigned char *x = xs, x0 = *xs, *y = ys;
 
@@ -236,20 +269,20 @@ rb_memsearch_with_char_size(const unsigned char *xs, long m, const unsigned char
     return -1;
 }
 
-static inline long
-rb_memsearch_wchar(const unsigned char *xs, long m, const unsigned char *ys, long n)
+static inline rb_len_t
+rb_memsearch_wchar(const unsigned char *xs, rb_len_t m, const unsigned char *ys, rb_len_t n)
 {
     return rb_memsearch_with_char_size(xs, m, ys, n, 2);
 }
 
-static inline long
-rb_memsearch_qchar(const unsigned char *xs, long m, const unsigned char *ys, long n)
+static inline rb_len_t
+rb_memsearch_qchar(const unsigned char *xs, rb_len_t m, const unsigned char *ys, rb_len_t n)
 {
     return rb_memsearch_with_char_size(xs, m, ys, n, 4);
 }
 
-long
-rb_memsearch(const void *x0, long m, const void *y0, long n, rb_encoding *enc)
+rb_len_t
+rb_memsearch(const void *x0, rb_len_t m, const void *y0, rb_len_t n, rb_encoding *enc)
 {
     const unsigned char *x = x0, *y = y0;
 
@@ -284,10 +317,6 @@ rb_memsearch(const void *x0, long m, const void *y0, long n, rb_encoding *enc)
     }
     return rb_memsearch_qs(x0, m, y0, n);
 }
-
-#define REG_ENCODING_NONE FL_USER6
-
-#define KCODE_FIXED FL_USER4
 
 static int
 char_to_option(int c)
@@ -350,16 +379,22 @@ rb_char_to_option_kcode(int c, int *option, int *kcode)
     return 1;
 }
 
+static bool
+reg_initialized_p(VALUE re)
+{
+    return FL_TEST_RAW(re, RREGEXP_INITIALIZED) && RREGEXP_SRC(re) && RREGEXP_SRC_PTR(re);
+}
+
 static void
 rb_reg_check(VALUE re)
 {
-    if (!RREGEXP_PTR(re) || !RREGEXP_SRC(re) || !RREGEXP_SRC_PTR(re)) {
+    if (!reg_initialized_p(re)) {
         rb_raise(rb_eTypeError, "uninitialized Regexp");
     }
 }
 
 static void
-rb_reg_expr_str(VALUE str, const char *s, long len,
+rb_reg_expr_str(VALUE str, const char *s, rb_len_t len,
                 rb_encoding *enc, rb_encoding *resenc, int term)
 {
     const char *p, *pend;
@@ -521,7 +556,7 @@ rb_reg_source(VALUE re)
 static VALUE
 rb_reg_inspect(VALUE re)
 {
-    if (!RREGEXP_PTR(re) || !RREGEXP_SRC(re) || !RREGEXP_SRC_PTR(re)) {
+    if (!reg_initialized_p(re)) {
         return rb_any_to_s(re);
     }
     return rb_reg_desc(re);
@@ -577,7 +612,7 @@ rb_reg_str_with_term(VALUE re, int term)
     options = RREGEXP_PTR(re)->options;
     VALUE src_str = RREGEXP_SRC(re);
     const UChar *ptr = (UChar *)RSTRING_PTR(src_str);
-    long len = RSTRING_LEN(src_str);
+    rb_len_t len = RSTRING_LEN(src_str);
   again:
     if (len >= 4 && ptr[0] == '(' && ptr[1] == '?') {
         int err = 1;
@@ -683,7 +718,7 @@ rb_reg_raise(const char *err, VALUE re)
 }
 
 static VALUE
-rb_enc_reg_error_desc(const char *s, long len, rb_encoding *enc, int options, const char *err)
+rb_enc_reg_error_desc(const char *s, rb_len_t len, rb_encoding *enc, int options, const char *err)
 {
     char opts[OPTBUF_SIZE + 1];	/* for '/' */
     VALUE desc = rb_str_buf_new2(err);
@@ -699,10 +734,10 @@ rb_enc_reg_error_desc(const char *s, long len, rb_encoding *enc, int options, co
     return rb_exc_new3(rb_eRegexpError, desc);
 }
 
-NORETURN(static void rb_enc_reg_raise(const char *s, long len, rb_encoding *enc, int options, const char *err));
+NORETURN(static void rb_enc_reg_raise(const char *s, rb_len_t len, rb_encoding *enc, int options, const char *err));
 
 static void
-rb_enc_reg_raise(const char *s, long len, rb_encoding *enc, int options, const char *err)
+rb_enc_reg_raise(const char *s, rb_len_t len, rb_encoding *enc, int options, const char *err)
 {
     rb_exc_raise(rb_enc_reg_error_desc(s, len, enc, options, err));
 }
@@ -858,38 +893,35 @@ static VALUE
 rb_reg_named_captures(VALUE re)
 {
     regex_t *reg = (rb_reg_check(re), RREGEXP_PTR(re));
-    VALUE hash = rb_hash_new_with_size(onig_number_of_names(reg));
+    VALUE hash = rb_hash_new_capa(onig_number_of_names(reg));
     onig_foreach_name(reg, reg_named_captures_iter, (void*)hash);
     return hash;
 }
 
 static int
-onig_new_with_source(regex_t** reg, const UChar* pattern, const UChar* pattern_end,
+onig_new_with_source(regex_t* reg, const UChar* pattern, const UChar* pattern_end,
                      OnigOptionType option, OnigEncoding enc, const OnigSyntaxType* syntax,
                      OnigErrorInfo* einfo, const char *sourcefile, int sourceline)
 {
     int r;
 
-    *reg = (regex_t* )malloc(sizeof(regex_t));
-    if (IS_NULL(*reg)) return ONIGERR_MEMORY;
+    if (IS_NULL(reg)) return ONIGERR_MEMORY;
 
-    r = onig_reg_init(*reg, option, ONIGENC_CASE_FOLD_DEFAULT, enc, syntax);
+    r = onig_reg_init(reg, option, ONIGENC_CASE_FOLD_DEFAULT, enc, syntax);
     if (r) goto err;
 
-    r = onig_compile_ruby(*reg, pattern, pattern_end, einfo, sourcefile, sourceline);
+    r = onig_compile_ruby(reg, pattern, pattern_end, einfo, sourcefile, sourceline);
     if (r) {
       err:
-        onig_free(*reg);
-        *reg = NULL;
+        onig_free_body(reg);
     }
     return r;
 }
 
-static Regexp*
-make_regexp(const char *s, long len, rb_encoding *enc, int flags, onig_errmsg_buffer err,
-        const char *sourcefile, int sourceline)
+static bool
+make_regexp(Regexp *rp, const char *s, rb_len_t len, rb_encoding *enc, int flags, onig_errmsg_buffer err,
+            const char *sourcefile, int sourceline)
 {
-    Regexp *rp;
     int r;
     OnigErrorInfo einfo;
 
@@ -900,13 +932,13 @@ make_regexp(const char *s, long len, rb_encoding *enc, int flags, onig_errmsg_bu
        from that.
     */
 
-    r = onig_new_with_source(&rp, (UChar*)s, (UChar*)(s + len), flags,
+    r = onig_new_with_source(rp, (UChar*)s, (UChar*)(s + len), flags,
                  enc, OnigDefaultSyntax, &einfo, sourcefile, sourceline);
     if (r) {
         onig_error_code_to_str((UChar*)err, r, &einfo);
-        return 0;
+        return false;
     }
-    return rp;
+    return true;
 }
 
 
@@ -1048,16 +1080,83 @@ match_set_regs(VALUE match, int num_regs, const OnigPosition *beg, const OnigPos
     rm->num_regs = num_regs;
 }
 
+/* Helpers for carrying a MatchData to another objspace via Ractor#send(move:).  The match's
+ * registers are written out to an onig-independent blob so the original malloc'd area can be
+ * freed, leaving an empty shell behind, and rebuilt from the blob on the receiving side. */
+void *
+rb_match_blob_dump(VALUE match, VALUE *regexp_out, VALUE *str_out, int *num_regs_out, bool release_source)
+{
+    struct RMatch *rm = RMATCH(match);
+    int n = rm->num_regs;
+    *regexp_out = rm->regexp;
+    *str_out = rm->str;
+    *num_regs_out = n;
+
+    OnigPosition *blob = ALLOC_N(OnigPosition, n ? 2 * n : 1);
+    const OnigPosition *beg = RMATCH_BEG_PTR(match);
+    const OnigPosition *end = RMATCH_END_PTR(match);
+    for (int i = 0; i < n; i++) {
+        blob[2 * i] = beg[i];
+        blob[2 * i + 1] = end[i];
+    }
+
+    /* A copy leaves the source usable; only a move takes its internals apart. */
+    if (release_source) {
+        if (FL_TEST_RAW(match, RMATCH_ONIG)) {
+            onig_region_free(&rm->as.onig, 0);
+            memset(&rm->as.onig, 0, sizeof(rm->as.onig));
+            FL_UNSET_RAW(match, RMATCH_ONIG);
+        }
+        if (rm->char_offset) {
+            ruby_xfree(rm->char_offset);
+            rm->char_offset = NULL;
+            rm->char_offset_num_allocated = 0;
+        }
+    }
+    return blob;
+}
+
+VALUE
+rb_match_blob_alloc(VALUE klass, int num_regs)
+{
+    return match_alloc_n(klass, num_regs);
+}
+
+void
+rb_match_blob_load(VALUE match, VALUE regexp, VALUE str, int num_regs, const void *blob_)
+{
+    const OnigPosition *blob = blob_;
+    struct RMatch *rm = RMATCH(match);
+    RB_OBJ_WRITE(match, &rm->str, str);
+    RB_OBJ_WRITE(match, &rm->regexp, regexp);
+
+    OnigPosition *beg = ALLOC_N(OnigPosition, num_regs ? num_regs : 1);
+    OnigPosition *end = ALLOC_N(OnigPosition, num_regs ? num_regs : 1);
+    for (int i = 0; i < num_regs; i++) {
+        beg[i] = blob[2 * i];
+        end[i] = blob[2 * i + 1];
+    }
+    match_set_regs(match, num_regs, beg, end);
+    ruby_xfree(beg);
+    ruby_xfree(end);
+}
+
+void
+rb_match_blob_free(void *blob)
+{
+    ruby_xfree(blob);
+}
+
 typedef struct {
-    long byte_pos;
-    long char_pos;
+    rb_len_t byte_pos;
+    rb_len_t char_pos;
 } pair_t;
 
 static int
 pair_byte_cmp(const void *pair1, const void *pair2)
 {
-    long diff = ((pair_t*)pair1)->byte_pos - ((pair_t*)pair2)->byte_pos;
-#if SIZEOF_LONG > SIZEOF_INT
+    rb_len_t diff = ((pair_t*)pair1)->byte_pos - ((pair_t*)pair2)->byte_pos;
+#if SIZEOF_RB_LEN_T > SIZEOF_INT
     return diff ? diff > 0 ? 1 : -1 : 0;
 #else
     return (int)diff;
@@ -1069,7 +1168,7 @@ update_char_offset(VALUE match)
 {
     struct RMatch *rm = RMATCH(match);
     int i, num_regs, num_pos;
-    long c;
+    rb_len_t c;
     char *s, *p, *q;
     rb_encoding *enc;
     pair_t *pairs;
@@ -1144,8 +1243,8 @@ match_check(VALUE match)
 }
 
 /* :nodoc: */
-static VALUE
-match_init_copy(VALUE obj, VALUE orig)
+VALUE
+rb_match_init_copy(VALUE obj, VALUE orig)
 {
     struct RMatch *rm = RMATCH(obj);
 
@@ -1311,8 +1410,8 @@ match_offset(VALUE match, VALUE n)
         return rb_assoc_new(Qnil, Qnil);
 
     update_char_offset(match);
-    return rb_assoc_new(LONG2NUM(RMATCH(match)->char_offset[i].beg),
-                        LONG2NUM(RMATCH(match)->char_offset[i].end));
+    return rb_assoc_new(LEN2NUM(RMATCH(match)->char_offset[i].beg),
+                        LEN2NUM(RMATCH(match)->char_offset[i].end));
 }
 
 /*
@@ -1343,7 +1442,7 @@ match_byteoffset(VALUE match, VALUE n)
 
     if (RMATCH_BEG(match, i) < 0)
         return rb_assoc_new(Qnil, Qnil);
-    return rb_assoc_new(LONG2NUM(RMATCH_BEG(match, i)), LONG2NUM(RMATCH_END(match, i)));
+    return rb_assoc_new(LEN2NUM(RMATCH_BEG(match, i)), LEN2NUM(RMATCH_END(match, i)));
 }
 
 
@@ -1366,7 +1465,7 @@ match_bytebegin(VALUE match, VALUE n)
 
     if (RMATCH_BEG(match, i) < 0)
         return Qnil;
-    return LONG2NUM(RMATCH_BEG(match, i));
+    return LEN2NUM(RMATCH_BEG(match, i));
 }
 
 
@@ -1389,7 +1488,7 @@ match_byteend(VALUE match, VALUE n)
 
     if (RMATCH_BEG(match, i) < 0)
         return Qnil;
-    return LONG2NUM(RMATCH_END(match, i));
+    return LEN2NUM(RMATCH_END(match, i));
 }
 
 
@@ -1414,7 +1513,7 @@ match_begin(VALUE match, VALUE n)
         return Qnil;
 
     update_char_offset(match);
-    return LONG2NUM(RMATCH(match)->char_offset[i].beg);
+    return LEN2NUM(RMATCH(match)->char_offset[i].beg);
 }
 
 
@@ -1439,7 +1538,7 @@ match_end(VALUE match, VALUE n)
         return Qnil;
 
     update_char_offset(match);
-    return LONG2NUM(RMATCH(match)->char_offset[i].end);
+    return LEN2NUM(RMATCH(match)->char_offset[i].end);
 }
 
 /*
@@ -1475,7 +1574,7 @@ match_nth(VALUE match, VALUE n)
 
     backref_number_check(match, i);
 
-    long start = RMATCH_BEG(match, i), end = RMATCH_END(match, i);
+    rb_len_t start = RMATCH_BEG(match, i), end = RMATCH_END(match, i);
     if (start < 0)
         return Qnil;
 
@@ -1525,10 +1624,8 @@ match_nth_length(VALUE match, VALUE n)
     update_char_offset(match);
     const struct rmatch_offset *const ofs =
         &RMATCH(match)->char_offset[i];
-    return LONG2NUM(ofs->end - ofs->beg);
+    return LEN2NUM(ofs->end - ofs->beg);
 }
-
-#define MATCH_BUSY FL_USER2
 
 void
 rb_match_busy(VALUE match)
@@ -1552,7 +1649,12 @@ rb_match_count(VALUE match)
 static VALUE
 match_alloc_or_reuse(VALUE existing, int num_regs)
 {
+    /* $~ can hold a Ractor::MovedObject: Ractor#send(move: true) hollows the
+     * MatchData out in place and the husk keeps the old RMatch body, so its capa
+     * still reads as reusable.  Reusing it would write RMatch fields into a frozen
+     * T_OBJECT, so check the type before trusting the body. */
     if (!NIL_P(existing) &&
+        RB_TYPE_P(existing, T_MATCH) &&
         !FL_TEST(existing, MATCH_BUSY) &&
         RMATCH(existing)->capa >= num_regs * 2) {
         return existing;
@@ -1561,7 +1663,7 @@ match_alloc_or_reuse(VALUE existing, int num_regs)
 }
 
 static void
-match_set_string(VALUE m, VALUE string, long pos, long len)
+match_set_string(VALUE m, VALUE string, rb_len_t pos, rb_len_t len)
 {
     struct RMatch *match = (struct RMatch *)m;
 
@@ -1572,7 +1674,7 @@ match_set_string(VALUE m, VALUE string, long pos, long len)
 }
 
 VALUE
-rb_backref_set_string(VALUE string, long pos, long len)
+rb_backref_set_string(VALUE string, rb_len_t pos, rb_len_t len)
 {
     VALUE match = match_alloc_or_reuse(rb_backref_get(), 1);
     match_set_string(match, string, pos, len);
@@ -1699,7 +1801,7 @@ rb_reg_prepare_re(VALUE re, VALUE str)
     rb_hrtime_t timelimit = reg->timelimit;
 
     const char *ptr;
-    long len;
+    rb_len_t len;
     RSTRING_GETMEM(unescaped, ptr, len);
 
     /* If there are no other users of this regex, then we can directly overwrite it. */
@@ -1771,10 +1873,10 @@ rb_reg_onig_match(VALUE re, VALUE str,
     return result;
 }
 
-long
-rb_reg_adjust_startpos(VALUE re, VALUE str, long pos, int reverse)
+rb_len_t
+rb_reg_adjust_startpos(VALUE re, VALUE str, rb_len_t pos, int reverse)
 {
-    long range;
+    rb_len_t range;
     rb_encoding *enc;
     UChar *p, *string;
 
@@ -1803,8 +1905,8 @@ rb_reg_adjust_startpos(VALUE re, VALUE str, long pos, int reverse)
 }
 
 struct reg_onig_search_args {
-    long pos;
-    long range;
+    rb_len_t pos;
+    rb_len_t range;
 };
 
 static OnigPosition
@@ -1812,7 +1914,7 @@ reg_onig_search(regex_t *reg, VALUE str, struct re_registers *regs, void *args_p
 {
     struct reg_onig_search_args *args = (struct reg_onig_search_args *)args_ptr;
     const char *ptr;
-    long len;
+    rb_len_t len;
     RSTRING_GETMEM(str, ptr, len);
 
     return onig_search(
@@ -1826,10 +1928,10 @@ reg_onig_search(regex_t *reg, VALUE str, struct re_registers *regs, void *args_p
 }
 
 /* returns byte offset */
-static long
-rb_reg_search_set_match(VALUE re, VALUE str, long pos, int reverse, int set_backref_str, VALUE *set_match)
+static rb_len_t
+rb_reg_search_set_match(VALUE re, VALUE str, rb_len_t pos, int reverse, int set_backref_str, VALUE *set_match)
 {
-    long len = RSTRING_LEN(str);
+    rb_len_t len = RSTRING_LEN(str);
     if (pos > len || pos < 0) {
         rb_backref_set(Qnil);
         return -1;
@@ -1888,14 +1990,14 @@ rb_reg_search_set_match(VALUE re, VALUE str, long pos, int reverse, int set_back
     return result;
 }
 
-long
-rb_reg_search0(VALUE re, VALUE str, long pos, int reverse, int set_backref_str, VALUE *match)
+rb_len_t
+rb_reg_search0(VALUE re, VALUE str, rb_len_t pos, int reverse, int set_backref_str, VALUE *match)
 {
     return rb_reg_search_set_match(re, str, pos, reverse, set_backref_str, match);
 }
 
-long
-rb_reg_search(VALUE re, VALUE str, long pos, int reverse)
+rb_len_t
+rb_reg_search(VALUE re, VALUE str, rb_len_t pos, int reverse)
 {
     return rb_reg_search_set_match(re, str, pos, reverse, 1, NULL);
 }
@@ -1904,7 +2006,7 @@ static OnigPosition
 reg_onig_match(regex_t *reg, VALUE str, struct re_registers *regs, void *_)
 {
     const char *ptr;
-    long len;
+    rb_len_t len;
     RSTRING_GETMEM(str, ptr, len);
 
     return onig_match(
@@ -1969,7 +2071,7 @@ VALUE
 rb_reg_nth_match(int nth, VALUE match)
 {
     VALUE str;
-    long start, end, len;
+    rb_len_t start, end, len;
 
     if (NIL_P(match)) return Qnil;
     match_check(match);
@@ -2048,7 +2150,7 @@ VALUE
 rb_reg_match_post(VALUE match)
 {
     VALUE str;
-    long pos;
+    rb_len_t pos;
 
     if (NIL_P(match)) return Qnil;
     match_check(match);
@@ -2078,7 +2180,7 @@ rb_reg_match_last(VALUE match)
 {
     int i = match_last_index(match);
     if (i <= 0) return Qnil;
-    long start = RMATCH_BEG(match, i);
+    rb_len_t start = RMATCH_BEG(match, i);
     return rb_str_subseq(RMATCH(match)->str, start, RMATCH_END(match, i) - start);
 }
 
@@ -2127,7 +2229,7 @@ match_array(VALUE match, int start)
     target = RMATCH(match)->str;
 
     for (i = start; i < num_regs; i++) {
-        long beg = RMATCH_BEG(match, i);
+        rb_len_t beg = RMATCH_BEG(match, i);
         if (beg == -1) {
             rb_ary_push(ary, Qnil);
         }
@@ -2241,10 +2343,10 @@ namev_to_backref_number(VALUE match, VALUE name)
 }
 
 static VALUE
-match_ary_subseq(VALUE match, long beg, long len, VALUE result)
+match_ary_subseq(VALUE match, rb_len_t beg, rb_len_t len, VALUE result)
 {
-    long olen = RMATCH_NREGS(match);
-    long j, end = olen < beg+len ? olen : beg+len;
+    rb_len_t olen = RMATCH_NREGS(match);
+    rb_len_t j, end = olen < beg+len ? olen : beg+len;
     if (NIL_P(result)) result = rb_ary_new_capa(len);
     if (len == 0) return result;
 
@@ -2260,11 +2362,11 @@ match_ary_subseq(VALUE match, long beg, long len, VALUE result)
 static VALUE
 match_ary_aref(VALUE match, VALUE idx, VALUE result)
 {
-    long beg, len;
+    rb_len_t beg, len;
     int num_regs = RMATCH_NREGS(match);
 
     /* check if idx is Range */
-    switch (rb_range_beg_len(idx, &beg, &len, (long)num_regs, !NIL_P(result))) {
+    switch (rb_range_beg_len(idx, &beg, &len, (rb_len_t)num_regs, !NIL_P(result))) {
       case Qfalse:
         if (NIL_P(result)) return rb_reg_nth_match(NUM2INT(idx), match);
         rb_ary_push(result, rb_reg_nth_match(NUM2INT(idx), match));
@@ -2337,9 +2439,9 @@ match_aref(int argc, VALUE *argv, VALUE match)
         }
     }
     else {
-        long beg = NUM2LONG(idx);
-        long len = NUM2LONG(length);
-        long num_regs = RMATCH_NREGS(match);
+        rb_len_t beg = NUM2LEN(idx);
+        rb_len_t len = NUM2LEN(length);
+        rb_len_t num_regs = RMATCH_NREGS(match);
         if (len < 0) {
             return Qnil;
         }
@@ -2540,7 +2642,7 @@ match_named_captures(int argc, VALUE *argv, VALUE match)
     hash = rb_hash_new();
     struct named_captures_data data = { hash, match, symbolize_names };
 
-    onig_foreach_name(RREGEXP(RMATCH(match)->regexp)->ptr, match_named_captures_iter, &data);
+    onig_foreach_name(RREGEXP_PTR(RMATCH(match)->regexp), match_named_captures_iter, &data);
 
     return hash;
 }
@@ -2565,16 +2667,16 @@ static VALUE
 match_deconstruct_keys(VALUE match, VALUE keys)
 {
     VALUE h;
-    long i;
+    rb_len_t i;
 
     match_check(match);
 
     if (NIL_P(RMATCH(match)->regexp)) {
-        return rb_hash_new_with_size(0);
+        return rb_hash_new();
     }
 
     if (NIL_P(keys)) {
-        h = rb_hash_new_with_size(onig_number_of_names(RREGEXP_PTR(RMATCH(match)->regexp)));
+        h = rb_hash_new_capa(onig_number_of_names(RREGEXP_PTR(RMATCH(match)->regexp)));
 
         struct named_captures_data data = { h, match, 1 };
 
@@ -2586,10 +2688,10 @@ match_deconstruct_keys(VALUE match, VALUE keys)
     Check_Type(keys, T_ARRAY);
 
     if (onig_number_of_names(RREGEXP_PTR(RMATCH(match)->regexp)) < RARRAY_LEN(keys)) {
-        return rb_hash_new_with_size(0);
+        return rb_hash_new();
     }
 
-    h = rb_hash_new_with_size(RARRAY_LEN(keys));
+    h = rb_hash_new_capa(RARRAY_LEN(keys));
 
     for (i=0; i<RARRAY_LEN(keys); i++) {
         VALUE key = RARRAY_AREF(keys, i);
@@ -2634,7 +2736,7 @@ match_string(VALUE match)
 
 struct backref_name_tag {
     const UChar *name;
-    long len;
+    rb_len_t len;
 };
 
 static int
@@ -3377,13 +3479,13 @@ static void
 rb_reg_initialize_check(VALUE obj)
 {
     rb_check_frozen(obj);
-    if (RREGEXP_PTR(obj)) {
+    if (FL_TEST_RAW(obj, RREGEXP_INITIALIZED)) {
         rb_raise(rb_eTypeError, "already initialized regexp");
     }
 }
 
 static int
-rb_reg_initialize(VALUE obj, const char *s, long len, rb_encoding *enc,
+rb_reg_initialize(VALUE obj, const char *s, rb_len_t len, rb_encoding *enc,
                   int options, onig_errmsg_buffer err,
                   const char *sourcefile, int sourceline)
 {
@@ -3426,10 +3528,12 @@ rb_reg_initialize(VALUE obj, const char *s, long len, rb_encoding *enc,
         re->basic.flags |= REG_ENCODING_NONE;
     }
 
-    re->ptr = make_regexp(RSTRING_PTR(unescaped), RSTRING_LEN(unescaped), enc,
+    bool success = make_regexp(RREGEXP_PTR(obj), RSTRING_PTR(unescaped), RSTRING_LEN(unescaped), enc,
                           options & ARG_REG_OPTION_MASK, err,
                           sourcefile, sourceline);
-    if (!re->ptr) return -1;
+    if (!success) return -1;
+    FL_SET_RAW(obj, RREGEXP_INITIALIZED);
+
     if (RBASIC_CLASS(obj) == rb_cRegexp) {
         OBJ_FREEZE(obj);
     }
@@ -3475,10 +3579,10 @@ rb_reg_initialize_str(VALUE obj, VALUE str, int options, onig_errmsg_buffer err,
 VALUE
 rb_reg_s_alloc(VALUE klass)
 {
-    NEWOBJ_OF(re, struct RRegexp, klass, T_REGEXP, sizeof(struct RRegexp));
+    NEWOBJ_OF(re, struct RRegexp, klass, T_REGEXP, sizeof(struct RRegexp_and_re_pattern_buffer));
 
-    re->ptr = 0;
-    RB_OBJ_WRITE(re, &re->src, 0);
+    MEMZERO(RREGEXP_PTR((VALUE)re), struct re_pattern_buffer, 1);
+    RB_OBJ_WRITE((VALUE)re, &re->src, 0);
     re->usecnt = 0;
 
     return (VALUE)re;
@@ -3523,7 +3627,7 @@ rb_reg_init_str_enc(VALUE re, VALUE s, rb_encoding *enc, int options)
 }
 
 VALUE
-rb_reg_new_from_values(long cnt, const VALUE *elements, int opt)
+rb_reg_new_from_values(rb_len_t cnt, const VALUE *elements, int opt)
 {
     const VALUE ary = rb_ary_tmp_new_from_values(0, cnt, elements);
     VALUE val = rb_reg_new_str(rb_reg_preprocess_dregexp(ary, opt), opt);
@@ -3532,7 +3636,7 @@ rb_reg_new_from_values(long cnt, const VALUE *elements, int opt)
 }
 
 VALUE
-rb_enc_reg_new(const char *s, long len, rb_encoding *enc, int options)
+rb_enc_reg_new(const char *s, rb_len_t len, rb_encoding *enc, int options)
 {
     VALUE re = rb_reg_alloc();
     onig_errmsg_buffer err = "";
@@ -3546,7 +3650,7 @@ rb_enc_reg_new(const char *s, long len, rb_encoding *enc, int options)
 }
 
 VALUE
-rb_reg_new(const char *s, long len, int options)
+rb_reg_new(const char *s, rb_len_t len, int options)
 {
     return rb_enc_reg_new(s, len, rb_ascii8bit_encoding(), options);
 }
@@ -3633,10 +3737,18 @@ rb_reg_equal(VALUE re1, VALUE re2)
     if (re1 == re2) return Qtrue;
     if (!RB_TYPE_P(re2, T_REGEXP)) return Qfalse;
     rb_reg_check(re1); rb_reg_check(re2);
+
+    // src is a fstring, so a pointer comparison is enough
+    RUBY_ASSERT(FL_TEST_RAW(RREGEXP_SRC(re1), RSTRING_FSTR));
+    RUBY_ASSERT(FL_TEST_RAW(RREGEXP_SRC(re2), RSTRING_FSTR));
+
     if (FL_TEST(re1, KCODE_FIXED) != FL_TEST(re2, KCODE_FIXED)) return Qfalse;
     if (RREGEXP_PTR(re1)->options != RREGEXP_PTR(re2)->options) return Qfalse;
     if (RREGEXP_SRC_LEN(re1) != RREGEXP_SRC_LEN(re2)) return Qfalse;
     if (ENCODING_GET(re1) != ENCODING_GET(re2)) return Qfalse;
+
+    if (RREGEXP_SRC(re1) == RREGEXP_SRC(re2)) return Qtrue;
+    if (RREGEXP_SRC_PTR(re1) == RREGEXP_SRC_PTR(re2)) return Qtrue;
     return RBOOL(memcmp(RREGEXP_SRC_PTR(re1), RREGEXP_SRC_PTR(re2), RREGEXP_SRC_LEN(re1)) == 0);
 }
 
@@ -3693,37 +3805,54 @@ match_equal(VALUE match1, VALUE match2)
 
 /*
  *  call-seq:
- *    integer_at(index, base = 10) -> integer or nil
- *    integer_at(name, base = 10) -> integer or nil
+ *    integer_at(n, radix = 10) -> integer or nil
+ *    integer_at(name, radix = 10) -> integer or nil
  *
- *  Converts the matched substring to integer and return the result.
- *  +$~.integer_at(N)+ is equivalent to +$N&.to_i+.
+ *  Returns a captured substring converted to an integer;
+ *  the substring is interpreted as a numeric string in the given +radix+,
+ *  which defaults to +10+.
  *
- *    m = /(\d+{4})(\d+{2})(\d+{2})/.match("20260308")
+ *  With integer index +n+ given,
+ *  returns the <tt>n</tt>th capture converted to an integer:
+ *
+ *    re = /(\d+{4})(\d+{2})(\d+{2})/  # Capture year, month, day.
+ *    m = re.match("20260308")
  *    # => #<MatchData "20260308" 1:"2026" 2:"03" 3:"08">
- *    m.integer_at(0)     # => 20260308
- *    m.integer_at(1)     # => 2026
- *    m.integer_at(2)     # => 3
- *    m.integer_at(3)     # => 8
+ *    m.integer_at(0)  # => 20260308
+ *    m.integer_at(1)  # => 2026
+ *    m.integer_at(2)  # => 3
+ *    m.integer_at(3)  # => 8
+ *    m.integer_at(4)  # => nil
+ *    m.integer_at(-1) # => 8  # For negative index, counts backward in the captures.
  *
- *    m = /(?<y>\d+{4})(?<m>\d+{2})(?<d>\d+{2})/.match("20260308")
- *    m.integer_at("y")   # => 2026
- *    m.integer_at("m")   # => 3
- *    m.integer_at("d")   # => 8
+ *  With string +name+ given,
+ *  returns the named capture converted to an integer:
  *
- *  If the substring does not match, returns +nil+.
+ *    re = /(?<y>\d+{4})(?<m>\d+{2})(?<d>\d+{2})/
+ *    m = re.match("20260308")
+ *    # => #<MatchData "20260308" y:"2026" m:"03" d:"08">
+ *    m.integer_at('y')      # => 2026
+ *    m.integer_at('m')      # => 3
+ *    m.integer_at('d')      # => 8
+ *    m.integer_at('nosuch') # Raises IndexError: undefined group name reference: nosuch.
+ *
+ *  Returns +nil+ if there were no captures:
  *
  *    re = /(\d+)?/
- *    re.match("123").integer_at(1) #=> 123
- *    re.match("abc").integer_at(1) #=> nil
+ *    m = re.match('abc')
+ *    m.integer_at(0) # => nil
  *
- *  The string is converted in decimal by default.
+ *  The string is converted in the given +radix+:
  *
- *    /\d+/.match("011").integer_at(0)     #=> 10
- *    /\d+/.match("011").integer_at(0, 12) #=> 13
- *    /\d+/.match("011").integer_at(0, 0)  #=> 9
+ *    re = /\d+/
+ *    m = re.match('11')
+ *    m.integer_at(0)     # => 11
+ *    m.integer_at(0, 2)  # => 3
+ *    m.integer_at(0, 8)  # => 9
+ *    m.integer_at(0, 16) # => 17
+ *    m.integer_at(0, 1)  # Raises ArgumentError: invalid radix 1.
  *
- *  See also MatchData#[], String#to_i.
+ *  Related: MatchData#[], String#to_i.
  */
 static VALUE
 match_integer_at(int argc, VALUE *argv, VALUE match)
@@ -3749,12 +3878,12 @@ match_integer_at(int argc, VALUE *argv, VALUE match)
     if (nth >= RMATCH_NREGS(match)) return Qnil;
     if (nth < 0 && (nth += RMATCH_NREGS(match)) <= 0) return Qnil;
 
-    long start = RMATCH_BEG(match, nth), end = RMATCH_END(match, nth);
+    rb_len_t start = RMATCH_BEG(match, nth), end = RMATCH_END(match, nth);
     if (start < 0) return Qnil;
-    RUBY_ASSERT(start <= end, "%ld > %ld", start, end);
+    RUBY_ASSERT(start <= end, "%"PRIdLEN" > %"PRIdLEN, start, end);
 
     VALUE str = RMATCH(match)->str;
-    RUBY_ASSERT(end <= RSTRING_LEN(str), "%ld > %ld", end, RSTRING_LEN(str));
+    RUBY_ASSERT(end <= RSTRING_LEN(str), "%"PRIdLEN" > %"PRIdLEN, end, RSTRING_LEN(str));
 
     char *endp;
     return rb_int_parse_cstr(RSTRING_PTR(str) + start, end - start, &endp, NULL,
@@ -3775,8 +3904,8 @@ reg_operand(VALUE s, int check)
     }
 }
 
-static long
-reg_match_pos(VALUE re, VALUE *strp, long pos, VALUE* set_match)
+static rb_len_t
+reg_match_pos(VALUE re, VALUE *strp, rb_len_t pos, VALUE* set_match)
 {
     VALUE str = *strp;
 
@@ -3790,6 +3919,7 @@ reg_match_pos(VALUE re, VALUE *strp, long pos, VALUE* set_match)
             VALUE l = rb_str_length(str);
             pos += NUM2INT(l);
             if (pos < 0) {
+                rb_backref_set(Qnil);
                 return pos;
             }
         }
@@ -3856,10 +3986,10 @@ reg_match_pos(VALUE re, VALUE *strp, long pos, VALUE* set_match)
 VALUE
 rb_reg_match(VALUE re, VALUE str)
 {
-    long pos = reg_match_pos(re, &str, 0, NULL);
+    rb_len_t pos = reg_match_pos(re, &str, 0, NULL);
     if (pos < 0) return Qnil;
     pos = rb_str_sublen(str, pos);
-    return LONG2FIX(pos);
+    return LEN2NUM(pos);
 }
 
 /*
@@ -3885,7 +4015,7 @@ rb_reg_match(VALUE re, VALUE str)
 static VALUE
 rb_reg_eqq(VALUE re, VALUE str)
 {
-    long start;
+    rb_len_t start;
 
     str = reg_operand(str, FALSE);
     if (NIL_P(str)) {
@@ -3911,7 +4041,7 @@ rb_reg_eqq(VALUE re, VALUE str)
 VALUE
 rb_reg_match2(VALUE re)
 {
-    long start;
+    rb_len_t start;
     VALUE line = rb_lastline_get();
 
     if (!RB_TYPE_P(line, T_STRING)) {
@@ -3924,7 +4054,7 @@ rb_reg_match2(VALUE re)
         return Qnil;
     }
     start = rb_str_sublen(line, start);
-    return LONG2FIX(start);
+    return LEN2NUM(start);
 }
 
 
@@ -3973,10 +4103,10 @@ static VALUE
 rb_reg_match_m(int argc, VALUE *argv, VALUE re)
 {
     VALUE result = Qnil, str, initpos;
-    long pos;
+    rb_len_t pos;
 
     if (rb_scan_args(argc, argv, "11", &str, &initpos) == 2) {
-        pos = NUM2LONG(initpos);
+        pos = NUM2LEN(initpos);
     }
     else {
         pos = 0;
@@ -3984,7 +4114,6 @@ rb_reg_match_m(int argc, VALUE *argv, VALUE re)
 
     pos = reg_match_pos(re, &str, pos, &result);
     if (pos < 0) {
-        rb_backref_set(Qnil);
         return Qnil;
     }
     rb_match_busy(result);
@@ -4013,22 +4142,22 @@ rb_reg_match_m(int argc, VALUE *argv, VALUE re)
 static VALUE
 rb_reg_match_m_p(int argc, VALUE *argv, VALUE re)
 {
-    long pos = rb_check_arity(argc, 1, 2) > 1 ? NUM2LONG(argv[1]) : 0;
+    rb_len_t pos = rb_check_arity(argc, 1, 2) > 1 ? NUM2LEN(argv[1]) : 0;
     return rb_reg_match_p(re, argv[0], pos);
 }
 
 VALUE
-rb_reg_match_p(VALUE re, VALUE str, long pos)
+rb_reg_match_p(VALUE re, VALUE str, rb_len_t pos)
 {
     if (NIL_P(str)) return Qfalse;
     str = SYMBOL_P(str) ? rb_sym2str(str) : StringValue(str);
     if (pos) {
         if (pos < 0) {
-            pos += NUM2LONG(rb_str_length(str));
+            pos += NUM2LEN(rb_str_length(str));
             if (pos < 0) return Qfalse;
         }
         if (pos > 0) {
-            long len = 1;
+            rb_len_t len = 1;
             const char *beg = rb_str_subpos(str, pos, &len);
             if (!beg) return Qfalse;
             pos = beg - RSTRING_PTR(str);
@@ -4054,11 +4183,11 @@ str_to_option(VALUE str)
 {
     int flag = 0;
     const char *ptr;
-    long len;
+    rb_len_t len;
     str = rb_check_string_type(str);
     if (NIL_P(str)) return -1;
     RSTRING_GETMEM(str, ptr, len);
-    for (long i = 0; i < len; ++i) {
+    for (rb_len_t i = 0; i < len; ++i) {
         int f = char_to_option(ptr[i]);
         if (!f) {
             rb_raise(rb_eArgError, "unknown regexp option: %"PRIsVALUE, str);
@@ -4082,14 +4211,13 @@ static VALUE
 reg_copy(VALUE copy, VALUE orig)
 {
     int r;
-    regex_t *re;
-
     rb_reg_initialize_check(copy);
-    if ((r = onig_reg_copy(&re, RREGEXP_PTR(orig))) != 0) {
+    if ((r = onig_reg_copy_body(RREGEXP_PTR(copy), RREGEXP_PTR(orig))) != 0) {
         /* ONIGERR_MEMORY only */
         rb_raise(rb_eRegexpError, "%s", onig_error_code_to_format(r));
     }
-    RREGEXP_PTR(copy) = re;
+    FL_SET_RAW(copy, RREGEXP_INITIALIZED);
+
     RB_OBJ_WRITE(copy, &RREGEXP(copy)->src, RREGEXP(orig)->src);
     RREGEXP_PTR(copy)->timelimit = RREGEXP_PTR(orig)->timelimit;
     rb_enc_copy(copy, orig);
@@ -4406,7 +4534,7 @@ rb_reg_s_try_convert(VALUE dummy, VALUE re)
 static VALUE
 rb_reg_s_union(VALUE self, VALUE args0)
 {
-    long argc = RARRAY_LEN(args0);
+    rb_len_t argc = RARRAY_LEN(args0);
 
     if (argc == 0) {
         VALUE args[1];
@@ -4522,14 +4650,14 @@ rb_reg_s_union(VALUE self, VALUE args0)
  *    Regexp.union(*patterns) -> regexp
  *    Regexp.union(array_of_patterns) -> regexp
  *
- *  Returns a new regexp that is the union of the given patterns:
+ *  Returns a regexp that is the union of the given patterns:
  *
  *    r = Regexp.union(%w[cat dog])      # => /cat|dog/
  *    r.match('cat')      # => #<MatchData "cat">
  *    r.match('dog')      # => #<MatchData "dog">
  *    r.match('cog')      # => nil
  *
- *  For each pattern that is a string, <tt>Regexp.new(pattern)</tt> is used:
+ *  Each string pattern is escaped so that it is matched literally:
  *
  *    Regexp.union('penzance')             # => /penzance/
  *    Regexp.union('a+b*c')                # => /a\+b\*c/
@@ -4614,7 +4742,7 @@ do_regsub(VALUE str, VALUE src, VALUE regexp, int num_regs, const OnigPosition *
     rb_encoding *str_enc = rb_enc_get(str);
     rb_encoding *src_enc = rb_enc_get(src);
     int acompat = rb_enc_asciicompat(str_enc);
-    long n;
+    rb_len_t n;
 #define ASCGET(s,e,cl) (acompat ? (*(cl)=1,ISASCII((s)[0])?(s)[0]:-1) : rb_enc_ascget((s), (e), (cl), str_enc))
 
     RSTRING_GETMEM(str, s, n);
@@ -4671,8 +4799,8 @@ do_regsub(VALUE str, VALUE src, VALUE regexp, int num_regs, const OnigPosition *
                     name_end += c == -1 ? mbclen(name_end, e, str_enc) : clen;
                 }
                 if (name_end < e) {
-                    VALUE n = rb_str_subseq(str, (long)(name - RSTRING_PTR(str)),
-                                            (long)(name_end - name));
+                    VALUE n = rb_str_subseq(str, (rb_len_t)(name - RSTRING_PTR(str)),
+                                            (rb_len_t)(name_end - name));
                     struct re_registers tmp = {
                         .allocated = num_regs,
                         .num_regs = num_regs,
@@ -4784,6 +4912,7 @@ match_setter(VALUE val, ID _x, VALUE *_y)
 {
     if (!NIL_P(val)) {
         Check_Type(val, T_MATCH);
+        rb_match_busy(val);
     }
     rb_backref_set(val);
 }
@@ -5043,7 +5172,7 @@ Init_Regexp(void)
     rb_undef_method(CLASS_OF(rb_cMatch), "new");
     rb_undef_method(CLASS_OF(rb_cMatch), "allocate");
 
-    rb_define_method(rb_cMatch, "initialize_copy", match_init_copy, 1);
+    rb_define_method(rb_cMatch, "initialize_copy", rb_match_init_copy, 1);
     rb_define_method(rb_cMatch, "regexp", match_regexp, 0);
     rb_define_method(rb_cMatch, "names", match_names, 0);
     rb_define_method(rb_cMatch, "size", match_size, 0);

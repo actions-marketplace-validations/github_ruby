@@ -323,6 +323,12 @@ class TestParse < Test::Unit::TestCase
     end
     a.call
     assert_equal(42, b)
+
+    obj = BasicObject.new
+    assert_nothing_raised do
+      a = obj.instance_eval('-> a = "#{foo do end}" do end', __FILE__, __LINE__)
+    end
+    assert_raise_with_message(NoMethodError, /foo/) {a.call}
   end
 
   def test_block_call_colon2
@@ -1405,6 +1411,10 @@ x = __ENCODING__
     assert_not_match(/unexpected tSTRING_END/, e.message)
   end
 
+  def test_invalid_character_regexp_error
+    assert_syntax_error('/#{"\xcd"}/', /invalid multibyte character/)
+  end
+
   def test_lparenarg
     o = Struct.new(:x).new
     def o.i(x)
@@ -1507,6 +1517,24 @@ x = __ENCODING__
     assert_valid_syntax('let () { m(a) do; end }')
   end
 
+  def test_do_block_in_return_argument_inside_command_arguments
+    omit if ParserSupport.prism_enabled?
+
+    nodes = ->(node) do
+      return [] unless node.is_a?(RubyVM::AbstractSyntaxTree::Node)
+      [node] + node.children.flat_map {|child| nodes.call(child) }
+    end
+
+    {return: :RETURN, break: :BREAK, next: :NEXT}.each do |keyword, exit_type|
+      ast = RubyVM::AbstractSyntaxTree.parse("def f; 1.times { check 1, if true then #{keyword} foo + bar do end end }; end")
+      exit_node = nodes.call(ast).find {|node| node.type == exit_type }
+      exit_value = exit_node.children.find {|child| child.is_a?(RubyVM::AbstractSyntaxTree::Node) }
+      assert_equal(:OPCALL, exit_value.type, keyword)
+      block = nodes.call(exit_value).find {|node| node.type == :ITER }
+      assert_equal(:FCALL, block.children.first.type, keyword)
+    end
+  end
+
   def test_void_value_in_rhs
     w = "void value expression"
     [
@@ -1516,6 +1544,10 @@ x = __ENCODING__
       "x = begin return ensure return end",
       "x = begin return; rescue; return end",
       "x = begin return; rescue; return; else return end",
+      "x = return",
+      "x = return a",
+      "x = return a do end",
+      "x = return a b do end",
     ].each do |code|
       ex = assert_syntax_error(code, w)
       assert_equal(1, ex.message.scan(w).size, ->{"same #{w.inspect} warning should be just once\n#{w.message}"})

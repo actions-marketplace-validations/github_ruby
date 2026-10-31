@@ -12,6 +12,8 @@
 **********************************************************************/
 
 #include "internal/thread.h"
+#include "prism_compile.h"
+
 struct local_var_list {
     VALUE tbl;
 };
@@ -290,7 +292,8 @@ vm_call0_body(rb_execution_context_t *ec, struct rb_calling_info *calling, const
             {
                 rb_proc_t *proc;
                 GetProcPtr(calling->recv, proc);
-                ret = rb_vm_invoke_proc(ec, proc, calling->argc, argv, calling->kw_splat, calling->block_handler);
+                ret = rb_vm_invoke_proc(ec, proc, calling->argc, argv, calling->kw_splat, calling->block_handler,
+                                        rb_proc_refinements_cref_for_call(calling->recv));
                 goto success;
             }
           case OPTIMIZED_METHOD_TYPE_STRUCT_AREF:
@@ -593,9 +596,8 @@ static VALUE
 check_funcall_exec(VALUE v)
 {
     struct rescue_funcall_args *args = (void *)v;
-    return call_method_entry(args->ec, args->defined_class,
-                             args->recv, idMethodMissing,
-                             args->cme, args->argc, args->argv, args->kw_splat);
+    return rb_vm_call_kw(args->ec, args->recv, idMethodMissing,
+                         args->argc, args->argv, args->cme, args->kw_splat);
 }
 
 static VALUE
@@ -1080,6 +1082,7 @@ VALUE
 rb_funcallv(VALUE recv, ID mid, int argc, const VALUE *argv)
 {
     VM_ASSERT(ruby_thread_has_gvl_p());
+    VM_ASSERT(!RB_TYPE_P(recv, T_IMEMO));
 
     return rb_funcallv_scope(recv, mid, argc, argv, CALL_FCALL);
 }
@@ -1477,11 +1480,12 @@ vm_frametype_name(const rb_control_frame_t *cfp);
 static VALUE
 rb_iterate0(VALUE (* it_proc) (VALUE), VALUE data1,
             const struct vm_ifunc *const ifunc,
-            rb_execution_context_t *ec)
+            rb_execution_context_t *ec_arg)
 {
     enum ruby_tag_type state;
     volatile VALUE retval = Qnil;
-    rb_control_frame_t *const cfp = ec->cfp;
+    rb_execution_context_t * volatile ec = ec_arg;
+    rb_control_frame_t *volatile const cfp = ec->cfp;
 
     EC_PUSH_TAG(ec);
     state = EC_EXEC_TAG();
@@ -1723,10 +1727,20 @@ pm_eval_make_iseq(VALUE src, VALUE fname, int line,
     pm_options_line_set(result.options, line);
     result.node.coverage_enabled = coverage_enabled;
 
-    // Count scopes, one for each parent iseq, plus one for our local scope
+    // Count scopes, one for each parent iseq, plus one for our local scope.
+    // Also total the byte lengths of every local name so that they can all be
+    // copied into a single buffer.
     int scopes_count = 0;
+    size_t names_size = 0;
+
     do {
         scopes_count++;
+
+        int locals_count = ISEQ_BODY(iseq)->local_table_size;
+        for (int local_index = 0; local_index < locals_count; local_index++) {
+            ID local = ISEQ_BODY(iseq)->local_table[local_index];
+            if (rb_is_local_id(local)) names_size += RSTRING_LEN(rb_id2str(local));
+        }
     } while ((iseq = ISEQ_BODY(iseq)->parent_iseq));
     pm_options_scopes_init(result.options, scopes_count + 1);
 
@@ -1735,7 +1749,6 @@ pm_eval_make_iseq(VALUE src, VALUE fname, int line,
     // scopes array refer to root nodes on the tree, and higher indexes are the
     // leaf nodes.
     iseq = parent;
-    rb_encoding *encoding = rb_enc_get(src);
 
 #define FORWARDING_POSITIONALS_CHR '*'
 #define FORWARDING_POSITIONALS_STR "*"
@@ -1745,6 +1758,11 @@ pm_eval_make_iseq(VALUE src, VALUE fname, int line,
 #define FORWARDING_BLOCK_STR "&"
 #define FORWARDING_ALL_CHR '.'
 #define FORWARDING_ALL_STR "."
+
+    /* The scope locals are views into this buffer, so it must outlive every
+     * read of them, including building the parent scope nodes after parsing. */
+    uint8_t *names_buffer = names_size > 0 ? xmalloc(names_size) : NULL;
+    uint8_t *names_cursor = names_buffer;
 
     for (int scopes_index = 0; scopes_index < scopes_count; scopes_index++) {
         VALUE iseq_value = (VALUE)iseq;
@@ -1760,49 +1778,30 @@ pm_eval_make_iseq(VALUE src, VALUE fname, int line,
             ID local = ISEQ_BODY(iseq)->local_table[local_index];
 
             if (rb_is_local_id(local)) {
-                VALUE name_obj = rb_id2str(local);
-                const char *name = RSTRING_PTR(name_obj);
-                size_t length = RSTRING_LEN(name_obj);
+                VALUE name = rb_id2str(local);
+                size_t length = RSTRING_LEN(name);
 
-                // Explicitly skip numbered parameters. These should not be sent
-                // into the eval.
-                if (length == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9') {
-                    continue;
-                }
+                MEMCPY(names_cursor, RSTRING_PTR(name), char, length);
+                RB_GC_GUARD(name);
 
-                // Check here if this local can be represented validly in the
-                // encoding of the source string. If it _cannot_, then it should
-                // not be added to the constant pool as it would not be able to
-                // be referenced anyway.
-                if (rb_enc_str_coderange_scan(name_obj, encoding) == ENC_CODERANGE_BROKEN) {
-                    continue;
-                }
-
-                /* We need to duplicate the string because the Ruby string may
-                 * be embedded so compaction could move the string and the pointer
-                 * will change. */
-                char *name_dup = xmalloc(length);
-                MEMCPY(name_dup, name, char, length);
-
-                RB_GC_GUARD(name_obj);
-
-                pm_string_owned_init(scope_local, (uint8_t *) name_dup, length);
+                pm_string_init(scope_local, names_cursor, length);
+                names_cursor += length;
             }
             else if (local == idMULT) {
                 forwarding |= PM_OPTIONS_SCOPE_FORWARDING_POSITIONALS;
-                pm_string_constant_init(scope_local, FORWARDING_POSITIONALS_STR, 1);
+                pm_string_init(scope_local, (const uint8_t *) FORWARDING_POSITIONALS_STR, 1);
             }
             else if (local == idPow) {
                 forwarding |= PM_OPTIONS_SCOPE_FORWARDING_KEYWORDS;
-                pm_string_constant_init(scope_local, FORWARDING_KEYWORDS_STR, 1);
+                pm_string_init(scope_local, (const uint8_t *) FORWARDING_KEYWORDS_STR, 1);
             }
             else if (local == idAnd) {
                 forwarding |= PM_OPTIONS_SCOPE_FORWARDING_BLOCK;
-                pm_string_constant_init(scope_local, FORWARDING_BLOCK_STR, 1);
+                pm_string_init(scope_local, (const uint8_t *) FORWARDING_BLOCK_STR, 1);
             }
             else if (local == idDot3) {
                 forwarding |= PM_OPTIONS_SCOPE_FORWARDING_ALL;
-                pm_string_constant_init(scope_local, FORWARDING_ALL_STR, 1);
+                pm_string_init(scope_local, (const uint8_t *) FORWARDING_ALL_STR, 1);
             }
         }
 
@@ -1824,6 +1823,7 @@ pm_eval_make_iseq(VALUE src, VALUE fname, int line,
 
     // If the parse failed, clean up and raise.
     if (error != Qnil) {
+        if (names_buffer) SIZED_FREE_N(names_buffer, names_size);
         pm_parse_result_free(&result);
         rb_exc_raise(error);
     }
@@ -1887,6 +1887,8 @@ pm_eval_make_iseq(VALUE src, VALUE fname, int line,
         node = parent_scope;
         iseq = ISEQ_BODY(iseq)->parent_iseq;
     }
+
+    if (names_buffer) SIZED_FREE_N(names_buffer, names_size);
 
 #undef FORWARDING_POSITIONALS_CHR
 #undef FORWARDING_POSITIONALS_STR
@@ -1994,7 +1996,7 @@ eval_string_with_cref(VALUE self, VALUE src, rb_cref_t *cref, VALUE file, int li
 
     // EP is not escaped to the heap here, but captured and reused by another frame.
     // ZJIT's locals are incompatible with it unlike YJIT's, so invalidate the ISEQ for ZJIT.
-    rb_zjit_invalidate_no_ep_escape(CFP_ISEQ(cfp));
+    if (rb_zjit_enabled_p) rb_zjit_invalidate_no_ep_escape(CFP_ISEQ(cfp));
 
     iseq = eval_make_iseq(src, file, line, &block);
     if (!iseq) {
@@ -2004,7 +2006,7 @@ eval_string_with_cref(VALUE self, VALUE src, rb_cref_t *cref, VALUE file, int li
     /* TODO: what the code checking? */
     if (!cref && block.as.captured.code.val) {
         rb_cref_t *orig_cref = vm_get_cref(vm_block_ep(&block));
-        cref = vm_cref_dup(orig_cref);
+        cref = rb_vm_cref_dup(orig_cref);
     }
     vm_set_eval_stack(ec, iseq, cref, &block);
 
@@ -2216,6 +2218,7 @@ yield_under(VALUE self, int singleton, int argc, const VALUE *argv, int kw_splat
     const VALUE *ep = NULL;
     rb_cref_t *cref;
     int is_lambda = FALSE;
+    const rb_cref_t *proc_cref = NULL;
 
     if (block_handler != VM_BLOCK_HANDLER_NONE) {
       again:
@@ -2231,8 +2234,14 @@ yield_under(VALUE self, int singleton, int argc, const VALUE *argv, int kw_splat
             new_block_handler = VM_BH_FROM_IFUNC_BLOCK(&new_captured);
             break;
           case block_handler_type_proc:
-            is_lambda = rb_proc_lambda_p(block_handler) != Qfalse;
-            block_handler = vm_proc_to_block_handler(VM_BH_TO_PROC(block_handler));
+            {
+                VALUE procval = VM_BH_TO_PROC(block_handler);
+                rb_proc_t *po;
+                GetProcPtr(procval, po);
+                is_lambda = po->header.is_lambda;
+                if (po->header.is_refined) proc_cref = rb_proc_refinements_cref_for_call(procval);
+                block_handler = vm_block_to_block_handler(&po->block);
+            }
             goto again;
           case block_handler_type_symbol:
             return rb_sym_proc_call(SYM2ID(VM_BH_TO_SYMBOL(block_handler)),
@@ -2248,6 +2257,11 @@ yield_under(VALUE self, int singleton, int argc, const VALUE *argv, int kw_splat
 
     VM_ASSERT(singleton || RB_TYPE_P(self, T_MODULE) || RB_TYPE_P(self, T_CLASS));
     cref = vm_cref_push(ec, self, ep, TRUE, singleton);
+
+    if (proc_cref && !NIL_P(CREF_REFINEMENTS(proc_cref))) {
+        CREF_REFINEMENTS_SET(cref, rb_hash_dup(CREF_REFINEMENTS(proc_cref)));
+        CREF_REFINED_PROC_SET(cref);
+    }
 
     return vm_yield_with_cref(ec, argc, argv, kw_splat, cref, is_lambda);
 }
@@ -2427,7 +2441,7 @@ rb_obj_instance_exec(int argc, const VALUE *argv, VALUE self)
  *      class Foo; end
  *
  *      Foo.module_eval("puts __LINE__") # => 1
- *      Foo.module_eval("puts __FILE__", nil, 10) # => 10
+ *      Foo.module_eval("puts __LINE__", nil, 10) # => 10
  *
  *  When a block is given, evaluates the block in the context
  *  of +self+:
@@ -2441,7 +2455,7 @@ rb_obj_instance_exec(int argc, const VALUE *argv, VALUE self)
  *      Foo.new.greeting
  *
  *  However, constant and class variable lookup differs between
- *  +string+ and block. When +string+ is given, contant and class
+ *  +string+ and block. When +string+ is given, constant and class
  *  variables are looked up in the context of +self+. When a block
  *  is given, the context of the lookup is not changed:
  *
@@ -2690,11 +2704,12 @@ rb_catch(const char *tag, rb_block_call_func_t func, VALUE data)
 
 static VALUE
 vm_catch_protect(VALUE tag, rb_block_call_func *func, VALUE data,
-                 enum ruby_tag_type *stateptr, rb_execution_context_t *volatile ec)
+                 enum ruby_tag_type *stateptr_arg, rb_execution_context_t *volatile ec)
 {
     enum ruby_tag_type state;
     VALUE val = Qnil;		/* OK */
     rb_control_frame_t *volatile saved_cfp = ec->cfp;
+    enum ruby_tag_type * volatile stateptr = stateptr_arg;
 
     EC_PUSH_TAG(ec);
 
@@ -2897,7 +2912,7 @@ rb_current_realfilepath(void)
         }
 
         // [Feature #19755] implicit eval location is "(eval at #{__FILE__}:#{__LINE__})"
-        const long len = RSTRING_LEN(path);
+        const rb_len_t len = RSTRING_LEN(path);
         if (len > EVAL_LOCATION_MARK_LEN+1) {
             const char *const ptr = RSTRING_PTR(path);
             if (ptr[len - 1] == ')' &&

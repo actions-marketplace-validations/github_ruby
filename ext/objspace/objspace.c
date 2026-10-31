@@ -13,20 +13,17 @@
 **********************************************************************/
 
 #include "internal.h"
-#include "internal/class.h"
-#include "internal/compilers.h"
 #include "internal/gc.h"
 #include "internal/hash.h"
 #include "internal/imemo.h"
+#include "internal/objspace.h"
 #include "internal/sanitizers.h"
 #include "ruby/io.h"
+#include "ruby/ractor.h"
 #include "ruby/re.h"
 #include "ruby/st.h"
 #include "symbol.h"
-
-#undef rb_funcall
-
-#include "ruby/ruby.h"
+#include "objspace.h"
 
 /*
  *  call-seq:
@@ -406,7 +403,7 @@ count_tdata_objects(int argc, VALUE *argv, VALUE self)
     return hash;
 }
 
-static ID imemo_type_ids[IMEMO_MASK+1];
+static ID imemo_type_ids[(IMEMO_MASK >> FL_USHIFT) + 1];
 
 static void
 count_imemo_objects_i(VALUE v, void *data)
@@ -510,7 +507,25 @@ iow_newobj(VALUE obj)
     return TypedData_Wrap_Struct(rb_cInternalObjectWrapper, &iow_data_type, (void *)obj);
 }
 
-/* Returns the type of the internal object. */
+/*
+ *  call-seq:
+ *     type -> symbol
+ *
+ *  Returns the type of the wrapped internal object as a symbol.
+ *
+ *  For example, an included module is represented internally as a +T_ICLASS+
+ *  object:
+ *
+ *    require 'objspace'
+ *
+ *    module M; end
+ *    class A; include M; end
+ *
+ *    iclass = ObjectSpace.internal_super_of(A)
+ *    iclass.type # => :T_ICLASS
+ *
+ *  The exact set of returned symbols is implementation specific.
+ */
 static VALUE
 iow_type(VALUE self)
 {
@@ -528,7 +543,16 @@ iow_inspect(VALUE self)
     return rb_sprintf("#<InternalObject:%p %"PRIsVALUE">", (void *)obj, rb_sym2str(type));
 }
 
-/* Returns the Object#object_id of the internal object. */
+/*
+ *  call-seq:
+ *     internal_object_id -> integer
+ *
+ *  Returns the Object#object_id of the wrapped internal object.
+ *
+ *  This value identifies the wrapped internal object, not the
+ *  ObjectSpace::InternalObjectWrapper instance. Use it only for debugging and
+ *  introspection; object ids of internal objects are implementation specific.
+ */
 static VALUE
 iow_internal_object_id(VALUE self)
 {
@@ -548,7 +572,7 @@ reachable_object_from_i(VALUE obj, void *data_ptr)
     VALUE key = obj;
     VALUE val = obj;
 
-    if (!rb_objspace_garbage_object_p(obj)) {
+    if ((!rb_objspace_foreign_object_p(obj) || RB_OBJ_SHAREABLE_P(obj)) && !rb_objspace_garbage_object_p(obj)) {
         if (NIL_P(rb_hash_lookup(data->refs, key))) {
             rb_hash_aset(data->refs, key, Qtrue);
 
@@ -656,7 +680,7 @@ reachable_object_from_root_i(const char *category, VALUE obj, void *ptr)
         rb_hash_aset(data->categories, category_str, category_objects);
     }
 
-    if (!rb_objspace_garbage_object_p(obj) &&
+    if ((!rb_objspace_foreign_object_p(obj) || RB_OBJ_SHAREABLE_P(obj)) && !rb_objspace_garbage_object_p(obj) &&
         obj != data->categories &&
         obj != data->last_category_objects) {
         if (rb_objspace_internal_object_p(obj)) {

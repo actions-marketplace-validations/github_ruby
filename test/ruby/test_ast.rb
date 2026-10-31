@@ -7,23 +7,18 @@ require_relative '../lib/parser_support'
 class RubyVM
   module AbstractSyntaxTree
     class Node
-      class CodePosition
+      CodePosition = Data.define(:lineno, :column) do
         include Comparable
-        attr_reader :lineno, :column
-        def initialize(lineno, column)
-          @lineno = lineno
-          @column = column
-        end
 
         def <=>(other)
-          case
-          when lineno < other.lineno
-            -1
-          when lineno == other.lineno
-            column <=> other.column
-          when lineno > other.lineno
-            1
-          end
+          (lineno <=> other.lineno).nonzero? || column <=> other.column
+        end
+        def to_s
+          "@#{lineno}:#{column}"
+        end
+        alias inspect to_s
+        def pretty_print(q)
+          q.text to_s
         end
       end
 
@@ -351,14 +346,13 @@ class TestAst < Test::Unit::TestCase
 
   def test_invalid_yield_no_memory_leak
     # [Bug #21383]
-    assert_no_memory_leak([], "#{<<-"begin;"}", "#{<<-'end;'}", rss: true)
+    assert_no_memory_leak([], "#{<<-"begin;"}", "#{<<-'end;'}", rss: true, samples: 2..100)
       code = proc do
         eval("class C; yield; end")
       rescue SyntaxError
       end
-      1_000.times(&code)
     begin;
-      100_000.times(&code)
+      200.times(&code)
     end;
   end
 

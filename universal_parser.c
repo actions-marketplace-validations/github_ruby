@@ -201,11 +201,15 @@
 #undef Qfalse
 #define Qfalse p->config->qfalse
 #define rb_eArgError p->config->eArgError()
-#undef rb_long2int
-#define rb_long2int p->config->long2int
+#undef rb_len2int
+#define rb_len2int p->config->long2int
 #define rb_enc_mbminlen p->config->enc_mbminlen
 #define rb_enc_isascii p->config->enc_isascii
 #define rb_enc_mbc_to_codepoint p->config->enc_mbc_to_codepoint
 
 #define rb_ast_new() \
     rb_ast_new(p->config)
+
+#define rb_source_hash_init      p->config->source_hash_init
+#define rb_source_hash_update    p->config->source_hash_update
+#define rb_source_hash_finalize  p->config->source_hash_finalize

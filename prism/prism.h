@@ -6,14 +6,11 @@
 #ifndef PRISM_H
 #define PRISM_H
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 #include "prism/arena.h"
 #include "prism/ast.h"
 #include "prism/buffer.h"
 #include "prism/diagnostic.h"
+#include "prism/errors_format.h"
 #include "prism/json.h"
 #include "prism/node.h"
 #include "prism/options.h"
@@ -122,9 +119,5 @@ extern "C" {
  * }
  * ```
  */
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif
