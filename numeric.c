@@ -4092,34 +4092,7 @@ rb_fix2str(VALUE x, int base)
     else {
         u = val;
     }
-    if (base == 10) {
-        /* Emit two digits per iteration from a precomputed table.  The
-         * compiler lowers `u % 100` and `u / 100` to a single multiply +
-         * shift, so each iteration costs roughly one multiply, one shift,
-         * and two stores.  About 2x fewer iterations than the classic
-         * per-digit loop for multi-digit inputs. */
-        while (u >= 100) {
-            unsigned long idx = (u % 100) * 2;
-            u /= 100;
-            b -= 2;
-            b[0] = ruby_decimal_digit_pairs[idx];
-            b[1] = ruby_decimal_digit_pairs[idx + 1];
-        }
-        if (u >= 10) {
-            unsigned long idx = u * 2;
-            b -= 2;
-            b[0] = ruby_decimal_digit_pairs[idx];
-            b[1] = ruby_decimal_digit_pairs[idx + 1];
-        }
-        else {
-            *--b = (char)('0' + u);
-        }
-    }
-    else {
-        do {
-            *--b = ruby_digitmap[(int)(u % base)];
-        } while (u /= base);
-    }
+    b -= ruby_convert_to_digits(b, u, base);
     if (neg) {
         *--b = '-';
     }
@@ -5705,7 +5678,7 @@ rb_int_abs(VALUE num)
 static VALUE
 fix_size(VALUE fix)
 {
-    return INT2FIX(sizeof(long));
+    return INT2FIX(sizeof(rb_len_t));
 }
 
 VALUE
@@ -5913,50 +5886,6 @@ static VALUE
 int_upto_size(VALUE from, VALUE args, VALUE eobj)
 {
     return ruby_num_interval_step_size(from, RARRAY_AREF(args, 0), INT2FIX(1), FALSE);
-}
-
-/*
- *  call-seq:
- *    upto(limit) {|i| ... } -> self
- *    upto(limit)            ->  enumerator
- *
- *  Calls the given block with each integer value from +self+ up to +limit+;
- *  returns +self+:
- *
- *    a = []
- *    5.upto(10) {|i| a << i }              # => 5
- *    a                                     # => [5, 6, 7, 8, 9, 10]
- *    a = []
- *    -5.upto(0) {|i| a << i }              # => -5
- *    a                                     # => [-5, -4, -3, -2, -1, 0]
- *    5.upto(4) {|i| fail 'Cannot happen' } # => 5
- *
- *  With no block given, returns an Enumerator.
- *
- */
-
-static VALUE
-int_upto(VALUE from, VALUE to)
-{
-    RETURN_SIZED_ENUMERATOR(from, 1, &to, int_upto_size);
-    if (FIXNUM_P(from) && FIXNUM_P(to)) {
-        long i, end;
-
-        end = FIX2LONG(to);
-        for (i = FIX2LONG(from); i <= end; i++) {
-            rb_yield(LONG2FIX(i));
-        }
-    }
-    else {
-        VALUE i = from, c;
-
-        while (!(c = rb_funcall(i, '>', 1, to))) {
-            rb_yield(i);
-            i = rb_funcall(i, '+', 1, INT2FIX(1));
-        }
-        ensure_cmp(c, i, to);
-    }
-    return from;
 }
 
 static VALUE
@@ -6613,7 +6542,6 @@ Init_Numeric(void)
     rb_define_method(rb_cInteger, "allbits?", int_allbits_p, 1);
     rb_define_method(rb_cInteger, "anybits?", int_anybits_p, 1);
     rb_define_method(rb_cInteger, "nobits?", int_nobits_p, 1);
-    rb_define_method(rb_cInteger, "upto", int_upto, 1);
     rb_define_method(rb_cInteger, "downto", int_downto, 1);
     rb_define_method(rb_cInteger, "succ", int_succ, 0);
     rb_define_method(rb_cInteger, "next", int_succ, 0);

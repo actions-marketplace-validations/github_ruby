@@ -771,7 +771,7 @@ rb_serial_t ruby_vm_constant_cache_invalidations = 0;
 rb_serial_t ruby_vm_constant_cache_misses = 0;
 rb_serial_t ruby_vm_global_cvar_state = 1;
 
-static const struct rb_callcache vm_empty_cc = {
+const struct rb_callcache rb_vm_empty_cc = {
     .flags = T_IMEMO | (imemo_callcache << FL_USHIFT) | VM_CALLCACHE_UNMARKABLE,
     .klass = Qundef,
     .cme_  = NULL,
@@ -781,7 +781,20 @@ static const struct rb_callcache vm_empty_cc = {
     }
 };
 
-static const struct rb_callcache vm_empty_cc_for_super = {
+/* Installed instead of a real cc at call sites of methods that opted out of
+ * call caching: dispatch resolves the cme on every call rather than leaving a
+ * cc behind on the receiver's class. */
+const struct rb_callcache rb_vm_uncached_cc = {
+    .flags = T_IMEMO | (imemo_callcache << FL_USHIFT) | VM_CALLCACHE_UNMARKABLE,
+    .klass = Qundef,
+    .cme_  = NULL,
+    .call_ = vm_call_uncached,
+    .aux_  = {
+        .v = Qfalse,
+    }
+};
+
+const struct rb_callcache rb_vm_empty_cc_for_super = {
     .flags = T_IMEMO | (imemo_callcache << FL_USHIFT) | VM_CALLCACHE_UNMARKABLE,
     .klass = Qundef,
     .cme_  = NULL,
@@ -1117,8 +1130,9 @@ vm_block_handler_escape(const rb_execution_context_t *ec, VALUE block_handler)
     return Qnil;
 }
 
+// child_ep is the on-stack ep of a frame whose prev ep is cfp->ep, or NULL.
 static VALUE
-vm_make_env_each(const rb_execution_context_t * const ec, rb_control_frame_t *const cfp)
+vm_make_env_each(const rb_execution_context_t * const ec, rb_control_frame_t *const cfp, const VALUE *const child_ep)
 {
     const VALUE * const ep = cfp->ep;
     VALUE *env_body, *env_ep;
@@ -1138,8 +1152,9 @@ vm_make_env_each(const rb_execution_context_t * const ec, rb_control_frame_t *co
                 VM_ASSERT(prev_cfp->ep != NULL);
             }
 
-            vm_make_env_each(ec, prev_cfp);
-            VM_FORCE_WRITE_SPECIAL_CONST(&ep[VM_ENV_DATA_INDEX_SPECVAL], VM_GUARDED_PREV_EP(prev_cfp->ep));
+            // Updates ep[VM_ENV_DATA_INDEX_SPECVAL] to point to the heap ep of prev_cfp
+            vm_make_env_each(ec, prev_cfp, ep);
+            VM_ASSERT(VM_ENV_PREV_EP(ep) == prev_cfp->ep);
         }
     }
     else {
@@ -1207,9 +1222,29 @@ vm_make_env_each(const rb_execution_context_t * const ec, rb_control_frame_t *co
     env->ep = env_ep;
     env->env = env_body;
     env->env_size = env_size;
+    VM_ENV_FLAGS_SET(env_ep, VM_ENV_FLAG_ESCAPED | VM_ENV_FLAG_WB_REQUIRED);
+
+    // Ensure the heap ep is fully initialized before cfp->ep and child_ep point to it,
+    // as rb_profile_frames() might read it from a signal handler.
+#if defined HAVE_DECL_ATOMIC_SIGNAL_FENCE && HAVE_DECL_ATOMIC_SIGNAL_FENCE
+    atomic_signal_fence(memory_order_seq_cst);
+#endif
 
     cfp->ep = env_ep;
-    VM_ENV_FLAGS_SET(env_ep, VM_ENV_FLAG_ESCAPED | VM_ENV_FLAG_WB_REQUIRED);
+
+    // The child frame must point to the heap ep before the on-stack ep flags are
+    // overwritten below, otherwise rb_profile_frames() called from a signal handler
+    // could walk from the child frame to the overwritten on-stack ep and crash.
+    if (child_ep) {
+        VM_FORCE_WRITE_SPECIAL_CONST(&child_ep[VM_ENV_DATA_INDEX_SPECVAL], VM_GUARDED_PREV_EP(env_ep));
+    }
+
+    // Ensure the stores to cfp->ep and child_ep above are not reordered after the
+    // overwrite of the on-stack ep flags below.
+#if defined HAVE_DECL_ATOMIC_SIGNAL_FENCE && HAVE_DECL_ATOMIC_SIGNAL_FENCE
+    atomic_signal_fence(memory_order_seq_cst);
+#endif
+
     VM_STACK_ENV_WRITE(ep, 0, (VALUE)env);		/* GC mark */
 
 #if 0
@@ -1227,7 +1262,7 @@ vm_make_env_each(const rb_execution_context_t * const ec, rb_control_frame_t *co
 static VALUE
 vm_make_env_object(const rb_execution_context_t *ec, rb_control_frame_t *cfp)
 {
-    VALUE envval = vm_make_env_each(ec, cfp);
+    VALUE envval = vm_make_env_each(ec, cfp, NULL);
 
     if (PROCDEBUG) {
         check_env_value((const rb_env_t *)envval);
@@ -1448,7 +1483,6 @@ struct collect_outer_variable_name_data {
     VALUE ary;
     VALUE read_only;
     bool yield;
-    bool isolate;
 };
 
 static VALUE
@@ -1479,8 +1513,7 @@ collect_outer_variable_names(ID id, VALUE val, void *ptr)
     }
     else {
         VALUE *store;
-        if (data->isolate ||
-            val == Qtrue /* write */) {
+        if (val == Qtrue /* write */) {
             store = &data->ary;
         }
         else {
@@ -1587,21 +1620,10 @@ proc_isolate_env(VALUE self, rb_proc_t *proc, VALUE read_only_variables)
     RB_OBJ_WRITTEN(self, Qundef, env);
 }
 
-static int
-proc_has_ivar_i(ID name, VALUE val, st_data_t arg)
-{
-    if (rb_is_instance_id(name)) {
-        *(bool *)arg = true;
-        return ST_STOP;
-    }
-    return ST_CONTINUE;
-}
-
 static VALUE
-proc_shared_outer_variables(struct rb_id_table *outer_variables, bool isolate, const char *message)
+proc_shared_outer_variables(struct rb_id_table *outer_variables, const char *message)
 {
     struct collect_outer_variable_name_data data = {
-        .isolate = isolate,
         .ary = Qfalse,
         .read_only = Qfalse,
         .yield = false,
@@ -1631,52 +1653,6 @@ proc_shared_outer_variables(struct rb_id_table *outer_variables, bool isolate, c
 }
 
 VALUE
-rb_proc_isolate_bang(VALUE self, VALUE replace_self)
-{
-    const rb_iseq_t *iseq = vm_proc_iseq(self);
-
-    if (iseq) {
-        rb_proc_t *proc = (rb_proc_t *)RTYPEDDATA_DATA(self);
-
-        if (proc->block.type != block_type_iseq) rb_raise(rb_eRuntimeError, "not supported yet");
-
-        if (!UNDEF_P(replace_self)) {
-            VM_ASSERT(rb_ractor_shareable_p(replace_self));
-            RB_OBJ_WRITE(self, &proc->block.as.captured.self, replace_self);
-        }
-
-        if (ISEQ_BODY(iseq)->outer_variables) {
-            proc_shared_outer_variables(ISEQ_BODY(iseq)->outer_variables, true, "isolate a Proc");
-        }
-
-        proc_isolate_env(self, proc, Qfalse);
-        proc->header.is_isolated = TRUE;
-        RB_OBJ_WRITE(self, &proc->block.as.captured.self, Qnil);
-    }
-
-    /* ivars are not traversed here, so their values may be unshareable */
-    if (UNLIKELY(rb_obj_shape_has_ivars(self))) {
-        bool has_ivar = false;
-        rb_ivar_foreach(self, proc_has_ivar_i, (st_data_t)&has_ivar);
-
-        if (has_ivar) {
-            rb_raise(rb_eRactorIsolationError, "can not isolate a Proc because it has instance variables");
-        }
-    }
-
-    RB_OBJ_SET_SHAREABLE(self);
-    return self;
-}
-
-VALUE
-rb_proc_isolate(VALUE self)
-{
-    VALUE dst = rb_proc_dup(self);
-    rb_proc_isolate_bang(dst, Qundef);
-    return dst;
-}
-
-VALUE
 rb_proc_ractor_make_shareable(VALUE self, VALUE replace_self)
 {
     const rb_iseq_t *iseq = vm_proc_iseq(self);
@@ -1700,7 +1676,7 @@ rb_proc_ractor_make_shareable(VALUE self, VALUE replace_self)
 
         if (ISEQ_BODY(iseq)->outer_variables) {
             read_only_variables =
-                proc_shared_outer_variables(ISEQ_BODY(iseq)->outer_variables, false, "make a Proc shareable");
+                proc_shared_outer_variables(ISEQ_BODY(iseq)->outer_variables, "make a Proc shareable");
         }
 
         proc_isolate_env(self, proc, read_only_variables);
@@ -2039,6 +2015,7 @@ invoke_block_from_c_proc(rb_execution_context_t *ec, const rb_proc_t *proc,
             }
             if (RHASH_EMPTY_P(keyword_hash)) {
                 argc--;
+                kw_splat = 0;
             }
             else {
                 ((VALUE *)argv)[argc-1] = rb_hash_dup(keyword_hash);
@@ -2474,26 +2451,43 @@ vm_redefinition_check_method_type(const rb_method_entry_t *me)
 }
 
 static void
-rb_vm_check_redefinition_opt_method(const rb_method_entry_t *me, VALUE klass)
+vm_warn_redefinition_opt_method(const rb_method_entry_t *me)
+{
+    rb_category_warn(RB_WARN_CATEGORY_PERFORMANCE,
+                     "Redefining '%s#%s' disables interpreter and JIT optimizations",
+                     rb_class2name(me->owner),
+                     rb_id2name(me->called_id));
+}
+
+/* When perf_warnings is non-NULL the caller holds the VM lock, where neither
+ * warning nor formatting the message is allowed, so the method entry is
+ * appended there for it to warn about after releasing the lock.
+ * See method_entry_warnings_emit(). */
+static void
+rb_vm_check_redefinition_opt_method(const rb_method_entry_t *me, VALUE klass, VALUE *perf_warnings)
 {
     st_data_t bop;
     if (RB_TYPE_P(klass, T_ICLASS) && RICLASS_IS_ORIGIN_P(klass) &&
             RB_TYPE_P(RBASIC_CLASS(klass), T_CLASS)) {
        klass = RBASIC_CLASS(klass);
     }
+
     if (vm_redefinition_check_method_type(me)) {
         if (st_lookup(vm_opt_method_def_table, (st_data_t)me->def, &bop)) {
             int flag = vm_redefinition_check_flag(klass);
             if (flag != 0) {
-                rb_category_warn(
-                    RB_WARN_CATEGORY_PERFORMANCE,
-                    "Redefining '%s#%s' disables interpreter and JIT optimizations",
-                    rb_class2name(me->owner),
-                    rb_id2name(me->called_id)
-                );
+                if (!NIL_P(ruby_verbose) && rb_warning_category_enabled_p(RB_WARN_CATEGORY_PERFORMANCE)) {
+                    if (perf_warnings) {
+                        if (!*perf_warnings) *perf_warnings = rb_ary_hidden_new(1);
+                        rb_ary_push(*perf_warnings, (VALUE)me);
+                    }
+                    else {
+                        vm_warn_redefinition_opt_method(me);
+                    }
+                }
                 rb_yjit_bop_redefined(flag, (enum ruby_basic_operators)bop);
                 rb_zjit_bop_redefined(flag, (enum ruby_basic_operators)bop);
-                ruby_vm_redefined_flag[bop] |= flag;
+                ruby_vm_redefined_flag[bop] |= (flag | ANY_REDEFINED_OP_FLAG);
             }
         }
     }
@@ -2506,7 +2500,7 @@ check_redefined_method(ID mid, VALUE value, void *data)
     const rb_method_entry_t *me = (rb_method_entry_t *)value;
     const rb_method_entry_t *newme = rb_method_entry(klass, mid);
 
-    if (newme != me) rb_vm_check_redefinition_opt_method(me, me->owner);
+    if (newme != me) rb_vm_check_redefinition_opt_method(me, me->owner, NULL);
 
     return ID_TABLE_CONTINUE;
 }
@@ -2552,8 +2546,8 @@ add_opt_method_entry(const rb_method_entry_t *me)
     }
 }
 
-static void
-vm_init_redefined_flag(void)
+void
+rb_vm_init_redefined_flag(void)
 {
     ID mid;
     enum ruby_basic_operators bop;
@@ -2565,7 +2559,7 @@ vm_init_redefined_flag(void)
     OP(MULT, MULT), (C(Integer), C(Float));
     OP(DIV, DIV), (C(Integer), C(Float));
     OP(MOD, MOD), (C(Integer), C(Float));
-    OP(Eq, EQ), (C(Integer), C(Float), C(String), C(Symbol));
+    OP(Eq, EQ), (C(Integer), C(Float), C(String), C(Symbol), C(NilClass), C(FalseClass), C(TrueClass));
     OP(Eqq, EQQ), (C(Integer), C(Float), C(Symbol), C(String),
                    C(NilClass), C(TrueClass), C(FalseClass));
     OP(LT, LT), (C(Integer), C(Float));
@@ -2960,6 +2954,39 @@ vm_exec_loop(rb_execution_context_t *ec, enum ruby_tag_type state,
 }
 
 #if USE_ZJIT
+typedef struct {
+    const uint8_t *bytes;
+    size_t pos; // in bits
+} zjit_stack_map_reader_t;
+
+// Read n <= 8 bits. Touches the next byte only when the bits straddle it.
+static inline unsigned int
+zjit_stack_map_read_bits(zjit_stack_map_reader_t *r, int n)
+{
+    size_t byte = r->pos / 8;
+    int shift = r->pos % 8;
+    unsigned int bits = r->bytes[byte] >> shift;
+    if (shift + n > 8) bits |= (unsigned int)r->bytes[byte + 1] << (8 - shift);
+    r->pos += n;
+    return bits & ((1u << n) - 1);
+}
+
+static inline int64_t
+zjit_stack_map_read_varint(zjit_stack_map_reader_t *r)
+{
+    const int chunk_bits = ZJIT_STACK_MAP_VARINT_BITS + 1; // payload, then continuation bit
+    const unsigned int payload_mask = (1u << ZJIT_STACK_MAP_VARINT_BITS) - 1;
+    uint64_t value = 0;
+    unsigned int chunk;
+    int shift = 0;
+    do {
+        chunk = zjit_stack_map_read_bits(r, chunk_bits);
+        value |= (uint64_t)(chunk & payload_mask) << shift;
+        shift += ZJIT_STACK_MAP_VARINT_BITS;
+    } while (chunk >> ZJIT_STACK_MAP_VARINT_BITS);
+    return (int64_t)value;
+}
+
 // Materialize JITFrame-enabled CFP into interpreter-compatible CFP
 static void
 zjit_materialize_frames(const rb_execution_context_t *ec, rb_control_frame_t *cfp, bool materialize_target)
@@ -2985,7 +3012,7 @@ zjit_materialize_frames(const rb_execution_context_t *ec, rb_control_frame_t *cf
             const zjit_jit_frame_t *jit_frame = CFP_ZJIT_FRAME(cfp);
             cfp->pc = jit_frame->pc;
             cfp->_iseq = (rb_iseq_t *)jit_frame->iseq;
-            if (jit_frame->materialize_block_code) {
+            if (ZJIT_FRAME_MATERIALIZE_BLOCK_CODE_P(jit_frame)) {
                 cfp->block_code = NULL;
             }
 
@@ -2993,32 +3020,47 @@ zjit_materialize_frames(const rb_execution_context_t *ec, rb_control_frame_t *cf
             // the exiting frame is already written by compile_exit_save_state()
             // and skipped here after materialize_exit_trampoline clears its
             // jit_return, so this restores older ZJIT frames from stack maps.
-            int32_t stack_size = (int32_t)jit_frame->stack_size;
-            if (stack_size > 0) {
+            if (jit_frame->stack_map) {
                 VALUE *stack = cfp->sp;
-                for (int32_t i = 0; i < stack_size; i++) {
-                    VALUE entry = jit_frame->stack[i];
-                    if (ZJIT_STACK_MAP_VREG_P(entry)) {
+                zjit_stack_map_reader_t reader = { jit_frame->stack_map, 1 }; // bit 0 is materialize_block_code
+#define WRITE_ONE(value) do { --stack; *stack = (value); } while (0)
+                for (int32_t i = 0;; i++) {
+                    unsigned int op = zjit_stack_map_read_bits(&reader, ZJIT_STACK_MAP_OP_BITS);
+                    if (op == ZJIT_STACK_MAP_OP_END) break;
+                    switch (op) {
+                      case ZJIT_STACK_MAP_OP_VREG:
                         // Decode a native stack slot offset generated by ZJIT's backend.
                         // It's an offset from NATIVE_BASE_PTR, which is copied into
-                        // cfp->jit_return, to the encoded stack slot.
-                        stack--;
-                        *stack = ((VALUE *)cfp->jit_return)[-(ssize_t)ZJIT_STACK_MAP_VREG_INDEX(entry)];
-                    }
-                    else if (ZJIT_STACK_MAP_SKIP_P(entry)) {
-                        stack -= ZJIT_STACK_MAP_SKIP_SIZE(entry);
-                    }
-                    else if (ZJIT_STACK_MAP_BASE_PTR_P(entry)) {
+                        // cfp->jit_return, to the native stack slot holding the value.
+                        WRITE_ONE(((VALUE *)cfp->jit_return)[-zjit_stack_map_read_varint(&reader)]);
+                        break;
+                      case ZJIT_STACK_MAP_OP_IMM: {
+                        VALUE value = (VALUE)zjit_stack_map_read_varint(&reader);
+                        RUBY_ASSERT(RB_SPECIAL_CONST_P(value)); // We don't GC mark stack map entries.
+                        WRITE_ONE(value);
+                        break;
+                      }
+                      case ZJIT_STACK_MAP_OP_NIL:
+                        WRITE_ONE(Qnil);
+                        break;
+                      case ZJIT_STACK_MAP_OP_SKIP:
+                        stack -= zjit_stack_map_read_varint(&reader);
+                        break;
+                      case ZJIT_STACK_MAP_OP_BASE_PTR: {
                         // This has to be the first code to align the write cursor for other entries
                         RUBY_ASSERT_ALWAYS(0 == i, "base_ptr stack map code only makes sense at 0");
-                        VALUE *base_ptr = (VALUE *)((VALUE *)cfp->jit_return)[-(ssize_t)ZJIT_STACK_MAP_BASE_PTR_SLOT_INDEX(entry)];
-                        stack = base_ptr + ZJIT_STACK_MAP_BASE_PTR_STACK_SIZE(entry);
-                    }
-                    else {
-                        stack--;
-                        *stack = entry;
+                        int64_t slot_index = zjit_stack_map_read_varint(&reader);
+                        int64_t stack_size = zjit_stack_map_read_varint(&reader);
+                        VALUE *base_ptr = (VALUE *)((VALUE *)cfp->jit_return)[-slot_index];
+                        stack = base_ptr + stack_size;
+                        break;
+                      }
+                      default:
+                        rb_bug("unknown ZJIT stackmap opcode: %u", op);
+                        break;
                     }
                 }
+#undef WRITE_ONE
             }
             cfp->jit_return = 0;
         }
@@ -3880,7 +3922,7 @@ rb_execution_context_update(rb_execution_context_t *ec)
                 // still contain stale data from a previous frame. Otherwise it
                 // was initialized by ZJIT and may have been written later by
                 // vm_caller_setup_arg_block (ISEQ frames) or rb_iterate0 (C frames).
-                if (!jit_frame->materialize_block_code) {
+                if (!ZJIT_FRAME_MATERIALIZE_BLOCK_CODE_P(jit_frame)) {
                     rb_gc_update_moved_ptr(&cfp->block_code);
                 }
             }
@@ -3952,7 +3994,7 @@ rb_execution_context_mark_ctx(const struct rb_gc_mark_ctx *ctx, const rb_executi
                 // still contain stale data from a previous frame. Otherwise it
                 // was initialized by ZJIT and may have been written later by
                 // vm_caller_setup_arg_block (ISEQ frames) or rb_iterate0 (C frames).
-                if (!jit_frame->materialize_block_code) {
+                if (!ZJIT_FRAME_MATERIALIZE_BLOCK_CODE_P(jit_frame)) {
                     rb_gc_mark_movable_ctx(ctx, (VALUE)cfp->block_code);
                 }
             }
@@ -4199,6 +4241,12 @@ rb_ec_clear_vm_stack(rb_execution_context_t *ec)
     // set cfp to NULL before clearing the stack in case `thread_profile_frames`
     // gets called in this middle of `rb_ec_set_vm_stack` via signal handler.
     ec->cfp = NULL;
+
+    // Ensure the store to ec->cfp above is not reordered after the stores below.
+#if defined HAVE_DECL_ATOMIC_SIGNAL_FENCE && HAVE_DECL_ATOMIC_SIGNAL_FENCE
+    atomic_signal_fence(memory_order_seq_cst);
+#endif
+
     rb_ec_set_vm_stack(ec, NULL, 0);
 }
 
@@ -4955,7 +5003,6 @@ Init_VM(void)
         rb_objspace_gc_enable(vm->ractor.main_ractor->objspace);
 #endif
     }
-    vm_init_redefined_flag();
 
     rb_block_param_proxy = rb_obj_alloc(rb_cObject);
     VALUE proxy_singleton = rb_singleton_class(rb_block_param_proxy);
@@ -4963,7 +5010,7 @@ Init_VM(void)
     rb_add_method_optimized(proxy_singleton, idAREF,  OPTIMIZED_METHOD_TYPE_BLOCK_CALL, 0, METHOD_VISI_PUBLIC);
     rb_add_method_optimized(proxy_singleton, idYield, OPTIMIZED_METHOD_TYPE_BLOCK_CALL, 0, METHOD_VISI_PUBLIC);
     rb_add_method_optimized(proxy_singleton, idEqq,   OPTIMIZED_METHOD_TYPE_BLOCK_CALL, 0, METHOD_VISI_PUBLIC);
-    rb_obj_freeze(rb_block_param_proxy);
+    rb_ractor_make_shareable(rb_block_param_proxy);
     rb_vm_register_global_object(rb_block_param_proxy);
 
     /* vm_backtrace.c */
@@ -5450,17 +5497,5 @@ vm_collect_usage_register(int reg, int isset)
         (*ruby_vm_collect_usage_func_register)(reg, isset);
 }
 #endif
-
-const struct rb_callcache *
-rb_vm_empty_cc(void)
-{
-    return &vm_empty_cc;
-}
-
-const struct rb_callcache *
-rb_vm_empty_cc_for_super(void)
-{
-    return &vm_empty_cc_for_super;
-}
 
 #include "vm_call_iseq_optimized.inc" /* required from vm_insnhelper.c */

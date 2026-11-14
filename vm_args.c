@@ -351,6 +351,23 @@ args_setup_kw_parameters_not_found(const VALUE *default_values, VALUE *locals, i
     }
 }
 
+/* Extends cfp->sp over the keyword locals so the GC marks them. The fast
+ * paths in vm_insnhelper.c call args_setup_kw_parameters with the locals
+ * above cfp->sp, and more than VM_KW_SPECIFIED_BITS_MAX keywords allocate
+ * a set while passed values are only referenced from the locals. */
+static void
+args_setup_kw_extend_sp(rb_execution_context_t *const ec, VALUE *const end)
+{
+    VALUE *sp = ec->cfp->sp;
+    if (sp >= end) return;
+
+    CHECK_VM_STACK_OVERFLOW0(ec->cfp, sp, end - sp);
+    for (; sp < end; sp++) {
+        *sp = Qnil;
+    }
+    ec->cfp->sp = end;
+}
+
 static void
 args_setup_kw_parameters(rb_execution_context_t *const ec, const rb_iseq_t *const iseq, const rb_callable_method_entry_t *cme,
                          VALUE *const passed_values, const int passed_keyword_len, const VALUE *const passed_keywords,
@@ -364,6 +381,12 @@ args_setup_kw_parameters(rb_execution_context_t *const ec, const rb_iseq_t *cons
     int i, di, found = 0;
     int unspecified_bits = 0;
     VALUE unspecified_bits_value = Qnil;
+    VALUE *orig_sp = NULL;
+
+    if (UNLIKELY(key_num > VM_KW_SPECIFIED_BITS_MAX)) {
+        orig_sp = ec->cfp->sp;
+        args_setup_kw_extend_sp(ec, locals + key_num + 1);
+    }
 
     for (i=0; i<req_key_num; i++) {
         ID key = acceptable_keywords[i];
@@ -403,6 +426,7 @@ args_setup_kw_parameters(rb_execution_context_t *const ec, const rb_iseq_t *cons
         unspecified_bits_value = INT2FIX(unspecified_bits);
     }
     locals[key_num] = unspecified_bits_value;
+    if (orig_sp) ec->cfp->sp = orig_sp;
 }
 
 static void
@@ -1136,7 +1160,10 @@ vm_caller_setup_arg_block(const rb_execution_context_t *ec, rb_control_frame_t *
             const rb_cref_t *cref = vm_env_cref(reg_cfp->ep);
             if (cref && !NIL_P(cref->refinements)) {
                 VALUE ref = cref->refinements;
-                VALUE func = rb_hash_lookup(ref, block_code);
+                /* the table caches funcs only for the Ractor that owns it: a func
+                 * stored from another Ractor lives in that Ractor's objspace, whose
+                 * GC does not see the table's reference to it */
+                VALUE func = rb_gc_obj_foreign_p(ref) ? Qnil : rb_hash_lookup(ref, block_code);
                 if (NIL_P(func)) {
                     /* TODO: limit cached funcs */
                     VALUE callback_arg = rb_ary_hidden_new(2);
@@ -1145,7 +1172,7 @@ vm_caller_setup_arg_block(const rb_execution_context_t *ec, rb_control_frame_t *
                     OBJ_FREEZE(callback_arg);
                     func = rb_func_lambda_new(refine_sym_proc_call, callback_arg, 1, UNLIMITED_ARGUMENTS);
                     /* the table is frozen when it belongs to a Proc#refined memo; skip the cache then */
-                    if (!OBJ_FROZEN(ref)) {
+                    if (!OBJ_FROZEN(ref) && !rb_gc_obj_foreign_p(ref)) {
                         rb_hash_aset(ref, block_code, func);
                     }
                 }

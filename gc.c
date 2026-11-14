@@ -27,7 +27,10 @@
 
 /* MALLOC_HEADERS_BEGIN */
 #ifndef HAVE_MALLOC_USABLE_SIZE
-# ifdef _WIN32
+# ifdef USE_MIMALLOC
+#  define HAVE_MALLOC_USABLE_SIZE
+#  define malloc_usable_size(a) mi_usable_size(a)
+# elif defined _WIN32
 #  define HAVE_MALLOC_USABLE_SIZE
 #  define malloc_usable_size(a) _msize(a)
 # elif defined HAVE_MALLOC_SIZE
@@ -39,6 +42,12 @@
 #ifdef HAVE_MALLOC_USABLE_SIZE
 # ifdef RUBY_ALTERNATIVE_MALLOC_HEADER
 /* Alternative malloc header is included in ruby/missing.h */
+# elif defined(USE_MIMALLOC)
+/* config.h defines restrict, which spoils __declspec(restrict) in mimalloc.h for clang-cl */
+#  pragma push_macro("restrict")
+#  undef restrict
+#  include <mimalloc.h>
+#  pragma pop_macro("restrict")
 # elif defined(HAVE_MALLOC_H)
 #  include <malloc.h>
 # elif defined(HAVE_MALLOC_NP_H)
@@ -468,7 +477,9 @@ int ruby_gc_debug_indent = 0;
 VALUE rb_mGC;
 
 static size_t malloc_offset = 0;
-#if defined(HAVE_MALLOC_USABLE_SIZE)
+/* With mimalloc, malloc() below is not what xmalloc uses, and mimalloc
+ * blocks have no header to make room for. */
+#if defined(HAVE_MALLOC_USABLE_SIZE) && !defined(USE_MIMALLOC)
 static size_t
 gc_compute_malloc_offset(void)
 {
@@ -679,7 +690,7 @@ typedef struct gc_function_map {
     bool (*during_postmortem_p)(void *objspace_ptr);
     bool (*obj_foreign_p)(void *objspace_ptr, VALUE obj);
     bool (*shref_marked_p)(void *objspace_ptr, VALUE obj);
-    size_t (*heap_page_count)(void *objspace_ptr);
+    void (*objspace_zombify)(void *objspace_ptr);
     void (*objspace_absorb)(void *dst_ptr, void *src_ptr);
     void (*gc_rest)(void *objspace_ptr);
     VALUE (*config_get)(void *objpace_ptr);
@@ -875,7 +886,7 @@ ruby_modular_gc_init(void)
     load_modular_gc_func(during_postmortem_p);
     load_modular_gc_func(obj_foreign_p);
     load_modular_gc_func(shref_marked_p);
-    load_modular_gc_func(heap_page_count);
+    load_modular_gc_func(objspace_zombify);
     load_modular_gc_func(objspace_absorb);
     load_modular_gc_func(gc_rest);
     load_modular_gc_func(config_set);
@@ -980,7 +991,7 @@ ruby_modular_gc_init(void)
 # define rb_gc_impl_during_postmortem_p rb_gc_functions.during_postmortem_p
 # define rb_gc_impl_obj_foreign_p rb_gc_functions.obj_foreign_p
 # define rb_gc_impl_shref_marked_p rb_gc_functions.shref_marked_p
-# define rb_gc_impl_heap_page_count rb_gc_functions.heap_page_count
+# define rb_gc_impl_objspace_zombify rb_gc_functions.objspace_zombify
 # define rb_gc_impl_objspace_absorb rb_gc_functions.objspace_absorb
 # define rb_gc_impl_gc_rest rb_gc_functions.gc_rest
 # define rb_gc_impl_config_get rb_gc_functions.config_get
@@ -1083,15 +1094,14 @@ rb_gc_init_objspaces(void)
 #endif
 }
 
-/* Stays true once the process has gone multi-Ractor (rb_multi_ractor_p goes back to
- * false when the other Ractors finish).  Used by verification that spans generation
- * state built while multiple Ractors ran. */
+/* Stays true once a second objspace has existed (rb_multi_ractor_p goes back to false
+ * when the other Ractors finish, and is false for the whole window in which the creator
+ * builds the child objspace). */
 static bool gc_ever_multi_ractor = false;
 
 bool
 rb_gc_ever_multi_ractor_p(void)
 {
-    if (!gc_ever_multi_ractor && rb_multi_ractor_p()) gc_ever_multi_ractor = true;
     return gc_ever_multi_ractor;
 }
 
@@ -1100,7 +1110,9 @@ rb_gc_ever_multi_ractor_p(void)
 void *
 rb_gc_objspace_alloc(void)
 {
-    gc_ever_multi_ractor = true;
+    /* The one store that ever runs is the first Ractor creation, which is by definition
+     * single-Ractor and so races no reader. */
+    if (!gc_ever_multi_ractor) gc_ever_multi_ractor = true;
     if (!rb_gc_impl_multi_objspace_p()) {
         /* One objspace shared by every Ractor. */
         return rb_gc_get_objspace();
@@ -1500,16 +1512,22 @@ rb_gc_declare_weak_references(VALUE obj)
     rb_gc_impl_declare_weak_references(rb_gc_get_objspace(), obj);
 }
 
-bool
-rb_gc_handle_weak_references_alive_p(VALUE obj)
+static inline bool
+gc_weak_reference_alive_p(void *objspace, VALUE obj)
 {
     if (SPECIAL_CONST_P(obj)) return true;
 
-    return rb_gc_impl_handle_weak_references_alive_p(rb_gc_get_objspace(), obj);
+    return rb_gc_impl_handle_weak_references_alive_p(objspace, obj);
+}
+
+bool
+rb_gc_handle_weak_references_alive_p(void *objspace, VALUE obj)
+{
+    return gc_weak_reference_alive_p(objspace, obj);
 }
 
 void
-rb_gc_handle_weak_references(VALUE obj)
+rb_gc_handle_weak_references(void *objspace, VALUE obj)
 {
     switch (BUILTIN_TYPE(obj)) {
       case T_DATA:
@@ -1517,7 +1535,7 @@ rb_gc_handle_weak_references(VALUE obj)
             const rb_data_type_t *type = RTYPEDDATA_TYPE(obj);
 
             if (type->function.handle_weak_references) {
-                (type->function.handle_weak_references)(RTYPEDDATA_GET_DATA(obj));
+                (type->function.handle_weak_references)(RTYPEDDATA_GET_DATA(obj), objspace);
             }
             else {
                 rb_bug(
@@ -1533,8 +1551,8 @@ rb_gc_handle_weak_references(VALUE obj)
           case imemo_callcache: {
             struct rb_callcache *cc = (struct rb_callcache *)obj;
             if (cc->klass != Qundef &&
-                (!rb_gc_handle_weak_references_alive_p(cc->klass) ||
-                 !rb_gc_handle_weak_references_alive_p((VALUE)cc->cme_))) {
+                (!gc_weak_reference_alive_p(objspace, cc->klass) ||
+                 !gc_weak_reference_alive_p(objspace, (VALUE)cc->cme_))) {
                 vm_cc_invalidate(cc);
             }
             break;
@@ -1543,7 +1561,7 @@ rb_gc_handle_weak_references(VALUE obj)
             struct rb_subclasses *subs = (struct rb_subclasses *)obj;
             VALUE *entries = rb_imemo_subclasses_entries(obj);
             for (uint32_t i = 0; i < subs->count; i++) {
-                if (entries[i] && !rb_gc_handle_weak_references_alive_p(entries[i])) {
+                if (entries[i] && !gc_weak_reference_alive_p(objspace, entries[i])) {
                     entries[i] = 0;
                 }
             }
@@ -1844,6 +1862,13 @@ rb_gc_obj_free(void *objspace, VALUE obj)
       case T_REGEXP:
         if (FL_TEST_RAW(obj, RREGEXP_INITIALIZED)) {
             onig_free_body(RREGEXP_PTR(obj));
+            struct rb_regexp_variant *variant = RREGEXP(obj)->variants;
+            while (variant) {
+                struct rb_regexp_variant *next = variant->next;
+                onig_free_body(&variant->reg);
+                SIZED_FREE(variant);
+                variant = next;
+            }
             RB_DEBUG_COUNTER_INC(obj_regexp_ptr);
         }
         break;
@@ -2377,16 +2402,16 @@ class_object_id(VALUE klass)
     return id;
 }
 
+static inline shape_id_t
+object_id_field_shape(shape_id_t shape_id)
+{
+    return rb_shape_complex_p(shape_id) ? ROOT_COMPLEX_WITH_OBJ_ID : rb_shape_object_id(shape_id);
+}
+
 static inline VALUE
 object_id_get(VALUE obj, shape_id_t shape_id)
 {
-    VALUE id;
-    if (rb_shape_complex_p(shape_id)) {
-        id = rb_obj_field_get(obj, ROOT_COMPLEX_WITH_OBJ_ID);
-    }
-    else {
-        id = rb_obj_field_get(obj, rb_shape_object_id(shape_id));
-    }
+    VALUE id = rb_obj_field_get(obj, object_id_field_shape(shape_id));
 
 #if RUBY_DEBUG
     if (!(FIXNUM_P(id) || RB_TYPE_P(id, T_BIGNUM))) {
@@ -2418,6 +2443,20 @@ object_id0(VALUE obj)
     return id;
 }
 
+// generic_field_set never mutates the published fields_obj of a shareable object,
+// and the fields_obj carries its owner's shape, so both are read from the one snapshot.
+static VALUE
+shareable_data_object_id(VALUE obj)
+{
+    VALUE fields_obj = RUBY_ATOMIC_VALUE_LOAD(RTYPEDDATA(obj)->fields_obj);
+    if (!fields_obj) return Qfalse;
+
+    shape_id_t shape_id = RBASIC_SHAPE_ID(fields_obj);
+    if (!rb_shape_has_object_id(shape_id)) return Qfalse;
+
+    return rb_imemo_fields_field_get(fields_obj, object_id_field_shape(shape_id));
+}
+
 static VALUE
 object_id(VALUE obj)
 {
@@ -2436,6 +2475,11 @@ object_id(VALUE obj)
     }
 
     if (UNLIKELY(rb_gc_multi_ractor_p() && rb_ractor_shareable_p(obj))) {
+        if (BUILTIN_TYPE(obj) == T_DATA) {
+            VALUE existing_id = shareable_data_object_id(obj);
+            if (existing_id) return existing_id;
+        }
+
         unsigned int lock_lev = RB_GC_VM_LOCK();
         VALUE id = object_id0(obj);
         RB_GC_VM_UNLOCK(lock_lev);
@@ -2664,6 +2708,10 @@ rb_obj_memsize_of(VALUE obj)
       case T_REGEXP:
         if (RREGEXP_PTR(obj)) {
             size += onig_memsize(RREGEXP_PTR(obj));
+            for (struct rb_regexp_variant *variant = RUBY_ATOMIC_PTR_LOAD(RREGEXP(obj)->variants);
+                 variant; variant = variant->next) {
+                size += sizeof(*variant) - sizeof(variant->reg) + onig_memsize(&variant->reg);
+            }
         }
         break;
       case T_DATA:
@@ -2914,6 +2962,25 @@ int
 ruby_stack_check(void)
 {
     return stack_check(GET_EC(), STACKFRAME_FOR_CALL_CFUNC);
+}
+
+/*
+ * Returns the number of bytes of machine stack that can be used from here
+ * before rb_ec_stack_check starts reporting an overflow, or SIZE_MAX if the size
+ * of the stack is not known.
+ */
+size_t
+rb_ec_stack_remaining(rb_execution_context_t *ec)
+{
+#if PREVENT_STACK_OVERFLOW && !defined(__EMSCRIPTEN__)
+    if (STACK_LEVEL_MAX == 0) return SIZE_MAX;
+    if (rb_ec_stack_check(ec)) return 0;
+
+    /* rb_ec_stack_check has just updated the end of the stack. */
+    return (STACK_LEVEL_MAX - STACKFRAME_FOR_CALL_CFUNC - STACK_LENGTH) * sizeof(VALUE);
+#else
+    return SIZE_MAX;
+#endif
 }
 
 /* ==================== Marking ==================== */
@@ -4249,19 +4316,6 @@ rb_gc_registered_addr_owned_by_registrant_p(VALUE *addr, void *objspace)
     return false;
 }
 
-/* True while the objspace is a zombie pending merge.  Registration ownership moves to
- * the inheritor before the zombie merge completes, so a value still owned by a zombie
- * is a safe transient for the verifier. */
-bool
-rb_gc_vm_zombie_objspace_p(void *objspace)
-{
-    rb_vm_t *vm = GET_VM();
-    for (size_t i = 0; i < vm->gc.zombie_objspaces_count; i++) {
-        if (vm->gc.zombie_objspaces[i].objspace == objspace) return true;
-    }
-    return false;
-}
-
 static bool
 gc_registered_addrs_remove(rb_ractor_t *r, VALUE *addr)
 {
@@ -4460,14 +4514,12 @@ zombie_objspaces_push(rb_vm_t *vm, void *objspace, void **owner_slot, struct rb_
         vm->gc.zombie_objspaces = grown;
         vm->gc.zombie_objspaces_capa = new_capa;
     }
-    size_t pages = rb_gc_impl_heap_page_count(objspace);
     vm->gc.zombie_objspaces[vm->gc.zombie_objspaces_count++] = (struct rb_objspace_zombie){
         .objspace = objspace,
         .owner_slot = owner_slot,
         .owner = owner,
-        .pages = pages,
     };
-    vm->gc.zombie_total_pages += pages;
+    rb_gc_impl_objspace_zombify(objspace);
 }
 
 /* Called for a Ractor that terminated without being joined.  Its objspace loses its
@@ -4570,7 +4622,6 @@ rb_gc_vm_forget_zombie(void *objspace)
     size_t n = vm->gc.zombie_objspaces_count;
     for (size_t i = 0; i < n; i++) {
         if (vm->gc.zombie_objspaces[i].objspace == objspace) {
-            vm->gc.zombie_total_pages -= vm->gc.zombie_objspaces[i].pages;
             vm->gc.zombie_objspaces[i] = vm->gc.zombie_objspaces[n - 1];
             vm->gc.zombie_objspaces_count = n - 1;
             break;
@@ -4578,34 +4629,11 @@ rb_gc_vm_forget_zombie(void *objspace)
     }
 }
 
-/* Total zombie pages, deciding whether to start a global GC.  An upper bound between
- * global cycles (each re-measures under the barrier), so a stale value cannot
- * re-trigger; a lock-free read at worst fires one cycle early or late. */
-size_t
-rb_gc_vm_zombie_total_pages(void)
-{
-    return GET_VM()->gc.zombie_total_pages;
-}
-
 /* Number of live Ractors, for the heap growth heuristic (r_mul); a racy read is fine. */
 unsigned int
 rb_gc_vm_ractor_count(void)
 {
     return GET_VM()->ractor.cnt;
-}
-
-/* Called by a global cycle from inside the barrier. */
-void
-rb_gc_vm_refresh_zombie_pages(void)
-{
-    rb_vm_t *vm = GET_VM();
-    size_t total = 0;
-    for (size_t i = 0; i < vm->gc.zombie_objspaces_count; i++) {
-        size_t pages = rb_gc_impl_heap_page_count(vm->gc.zombie_objspaces[i].objspace);
-        vm->gc.zombie_objspaces[i].pages = pages;
-        total += pages;
-    }
-    vm->gc.zombie_total_pages = total;
 }
 
 void
@@ -4725,9 +4753,8 @@ objspace_absorb_disowned_zombies(void)
         while (i < vm->gc.zombie_objspaces_count) {
             if (vm->gc.zombie_objspaces[i].owner_slot == NULL) {
                 void *zombie = vm->gc.zombie_objspaces[i].objspace;
-                /* Remove via forget, which also subtracts the entry's pages from
-                 * zombie_total_pages; a hand-written swap-remove would leave a phantom
-                 * total that keeps starting stop-the-world global cycles. */
+                /* Drop the entry before the merge, in this same VM-lock section:
+                 * objspace_absorb expects src to be out of the table. */
                 gc_absorbing_zombie++;
                 rb_gc_vm_forget_zombie(zombie);
                 objspace_absorb_merge(rb_gc_get_objspace(), zombie);
@@ -5652,7 +5679,7 @@ rb_gc_latest_gc_info(VALUE key)
 }
 
 static VALUE
-gc_stat(rb_execution_context_t *ec, VALUE self, VALUE arg, VALUE global_scope)
+gc_stat(rb_execution_context_t *ec, VALUE self, VALUE arg, VALUE process)
 {
     if (NIL_P(arg)) {
         arg = rb_hash_new();
@@ -5661,7 +5688,7 @@ gc_stat(rb_execution_context_t *ec, VALUE self, VALUE arg, VALUE global_scope)
         rb_raise(rb_eTypeError, "non-hash or symbol given");
     }
 
-    VALUE ret = rb_gc_impl_stat(RTEST(global_scope) ? NULL : rb_gc_get_objspace(), arg);
+    VALUE ret = rb_gc_impl_stat(RTEST(process) ? NULL : rb_gc_get_objspace(), arg);
 
     if (ret == Qundef) {
         GC_ASSERT(SYMBOL_P(arg));
@@ -6839,6 +6866,12 @@ rb_xcalloc_mul_add_mul(size_t x, size_t y, size_t z, size_t w) /* x * y + z * w 
     return ruby_xcalloc(u, 1);
 }
 
+#ifdef USE_MIMALLOC
+# define malloc(n) mi_malloc(n)
+# define calloc(n, s) mi_calloc(n, s)
+# define free(p) mi_free(p)
+#endif
+
 /* Mimic ruby_xmalloc, but need not rb_objspace.
  * should return pointer suitable for ruby_xfree
  */
@@ -6901,6 +6934,12 @@ ruby_mimfree(void *ptr)
 #endif
     free(ptr);
 }
+
+#ifdef USE_MIMALLOC
+# undef malloc
+# undef calloc
+# undef free
+#endif
 
 void
 rb_gc_adjust_memory_usage(ssize_t diff)

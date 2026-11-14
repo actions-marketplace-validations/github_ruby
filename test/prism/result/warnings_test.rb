@@ -95,6 +95,24 @@ module Ruby::Prism
       assert_warning("case 1; when 1, 1; end", "when' clause")
     end
 
+    # Negative zero and positive zero are the same key: Float#eql? treats them
+    # as equal and Float#hash gives them the same hash, so the second one
+    # overwrites the first.
+    def test_duplicated_float_zero
+      assert_warning("{ 0.0 => 1, -0.0 => 2 }", "duplicated and overwritten", compare: false)
+      assert_warning("case foo; when 0.0; when -0.0; end", "when' clause", compare: false)
+      refute_warning("{ 0.0 => 1, 1.0 => 2 }")
+    end
+
+    # The once flag only controls how many times an interpolated regular
+    # expression is compiled, so it does not change the value of a regular
+    # expression and both of these are the same key.
+    def test_duplicated_regular_expression_once
+      assert_warning("{ /a/ => 1, /a/o => 2 }", "duplicated and overwritten", compare: false)
+      assert_warning("case foo; when /a/; when /a/o; end", "when' clause", compare: false)
+      refute_warning("{ /a/ => 1, /a/i => 2 }")
+    end
+
     # Two literals with the same bytes are the same key only when they also end
     # up in the same encoding. An escape that locks the encoding to UTF-8 sets
     # FORCED_UTF8 whether or not the file is already UTF-8, so the flag has to
@@ -148,6 +166,13 @@ module Ruby::Prism
 
     def test_float_out_of_range
       assert_warning("_ = 1.0e100000", "out of range")
+      assert_warning("_ = 1.7976931348623159e308", "out of range")
+      assert_warning("_ = 1e-400", "out of range")
+      assert_warning("_ = 2.4703282292062327e-324", "out of range")
+
+      refute_warning("_ = 1e-310")
+      refute_warning("_ = 2.4703282292062328e-324")
+      refute_warning("_ = 0e99999")
     end
 
     def test_indentation_mismatch
@@ -366,6 +391,21 @@ module Ruby::Prism
       assert_warning("$foo", "a variable in void")
       assert_warning("$+", "a variable in void")
       assert_warning("$1", "a variable in void")
+      assert_warning("foo { _1; 1 }", "a variable in void")
+      assert_warning("foo { it; 1 }", "a variable in void", compare: RUBY_VERSION >= "3.4", version: "3.4")
+      refute_warning("foo { it; 1 }", compare: false, version: "3.3")
+
+      assert_warning("foo = 1; (foo); bar", "a variable in void")
+      assert_warning("foo = 1; begin; foo; end; bar", "a variable in void")
+      assert_warning("foo = 1; begin; (foo); end; bar", "a variable in void")
+      assert_warning("foo = 1; begin; begin; foo; end; end; bar", "a variable in void")
+      assert_warning("foo = 1; (foo)", "a variable in void")
+      assert_warning("foo = 1; begin; foo; end", "a variable in void")
+      # parse.y before 3.4 flattened parentheses fully, so it warns about these.
+      refute_warning("foo = 1; ((foo)); bar", compare: RUBY_VERSION >= "3.4")
+      refute_warning("foo = 1; (bar; foo); bar", compare: RUBY_VERSION >= "3.4")
+      refute_warning("foo = 1; begin; foo; rescue; end; bar")
+      refute_warning("foo = 1; begin; foo; ensure; end; bar")
 
       assert_warning("self", "self in void")
       assert_warning("nil", "nil in void")

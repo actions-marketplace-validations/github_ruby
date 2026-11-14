@@ -1,17 +1,20 @@
 #include "prism/internal/comments.h"
 
 #include "prism/internal/arena.h"
+#include "prism/internal/assert.h"
 #include "prism/internal/char.h"
 #include "prism/internal/node.h"
 #include "prism/internal/parser.h"
 
-#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* The state used while walking the tree to find the owner of each comment. */
 typedef struct {
-    /* The arena for memory that is only needed during the walk. */
+    /*
+     * The arena for memory that is only needed during the walk, which is the
+     * scratch arena of the parser.
+     */
     pm_arena_t *arena;
 
     /* The start of the source that was parsed. */
@@ -384,20 +387,20 @@ pm_comments_visit(pm_comments_walk_t *walk, const pm_node_t *node) {
  */
 void
 pm_comments_attach(pm_parser_t *parser, const pm_node_t *root) {
-    assert(PM_NODE_TYPE_P(root, PM_PROGRAM_NODE));
+    PRISM_ASSERT(PM_NODE_TYPE_P(root, PM_PROGRAM_NODE));
 
     uint32_t size = (uint32_t) parser->comment_list.size;
     if (size == 0) return;
 
-    pm_arena_t arena = { 0 };
+    pm_arena_t *arena = &parser->scratch_arena;
     pm_comments_walk_t walk = {
-        .arena = &arena,
+        .arena = arena,
         .source = parser->start,
         .comments = pm_comments_sort(parser, size),
         .size = size,
-        .starts = (uint32_t *) pm_arena_alloc(&arena, sizeof(uint32_t) * size, PRISM_ALIGNOF(uint32_t)),
-        .attached = (const pm_node_t **) pm_arena_zalloc(&arena, sizeof(pm_node_t *) * size, PRISM_ALIGNOF(pm_node_t *)),
-        .unclaimed = (uint32_t *) pm_arena_alloc(&arena, sizeof(uint32_t) * (size + 1), PRISM_ALIGNOF(uint32_t))
+        .starts = (uint32_t *) pm_arena_alloc(arena, sizeof(uint32_t) * size, PRISM_ALIGNOF(uint32_t)),
+        .attached = (const pm_node_t **) pm_arena_zalloc(arena, sizeof(pm_node_t *) * size, PRISM_ALIGNOF(pm_node_t *)),
+        .unclaimed = (uint32_t *) pm_arena_alloc(arena, sizeof(uint32_t) * (size + 1), PRISM_ALIGNOF(uint32_t))
     };
 
     for (uint32_t index = 0; index < size; index++) walk.starts[index] = walk.comments[index]->location.start;
@@ -418,7 +421,7 @@ pm_comments_attach(pm_parser_t *parser, const pm_node_t *root) {
         if (walk.attached[index] == NULL) walk.attached[index] = statements;
 
         uint32_t node_id = walk.attached[index]->node_id;
-        assert(node_id <= parser->node_id);
+        PRISM_ASSERT(node_id <= parser->node_id);
         if (node_id >= ranges_size) ranges_size = node_id + 1;
     }
 
@@ -442,8 +445,6 @@ pm_comments_attach(pm_parser_t *parser, const pm_node_t *root) {
         pm_comment_range_t *range = &ranges[walk.attached[index]->node_id];
         attachments[range->index + range->length++] = index;
     }
-
-    pm_arena_cleanup(&arena);
 
     parser->comment_attachments = (pm_comment_attachments_t) {
         .comments = walk.comments,

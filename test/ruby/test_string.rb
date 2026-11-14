@@ -217,6 +217,8 @@ class TestString < Test::Unit::TestCase
     s[/([A-Z]..)([A-Z]..)/, -2] = S("Bar")
     assert_equal(S("BarFoo"), s)
     assert_raise(IndexError) { s[/([A-Z]..)([A-Z]..)/, -3] = "None" }
+    assert_raise(IndexError) { s[/([A-Z]..)([A-Z]..)/, RbConfig::LIMITS["INT_MIN"]] = "None" }
+    assert_equal(S("BarFoo"), s)
 
     s = S("FooBar")
     s[S("Foo")] = S("Bar")
@@ -1618,7 +1620,6 @@ class TestString < Test::Unit::TestCase
 
   def test_each_line_modified_separator
     sep = S("x" * 1_000_000)
-    res = []
     assert_raise_with_message(RuntimeError, /string modified/) do
       S("a#{sep}b#{sep}c").each_line(sep) do |x|
         sep.clear
@@ -1886,6 +1887,14 @@ class TestString < Test::Unit::TestCase
     assert_index(2, S("にんにちは"), ?に, 1)
     assert_index(2, S("にんにちは"), ?に, 2)
     assert_index(nil, S("にんにちは"), ?に, 3)
+  end
+
+  def test_index_truncated_char_at_end
+    s = S("a" * 2009 + "\xF0")
+    assert_nil(s.index("needle!!!"))
+    s = S("a" * 2010 + "\xE3")
+    assert_nil(s.index("needle!!!"))
+    assert_nil(s.index("needle!!\xE3"))
   end
 
   def test_insert
@@ -3004,6 +3013,12 @@ class TestString < Test::Unit::TestCase
     replacements = ("A".."Z").to_h { |k| [k, k.downcase] }
     actual = S(("A".."Z").to_a.join.tr(replacements))
     assert_equal(expected, actual)
+
+    cesu = "\xED\xA0\x80\xED\xB0\x80"
+    (8..40).each do |n|
+      expected = ("BB" * n + cesu).force_encoding("CESU-8")
+      assert_equal(expected, S(("A" * n + cesu).force_encoding("CESU-8")).tr("A" => "BB"))
+    end
   end
 
   def test_tr_hash_modify

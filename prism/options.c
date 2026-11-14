@@ -4,6 +4,7 @@
 
 #include "prism/internal/allocator.h"
 #include "prism/internal/char.h"
+#include "prism/internal/oom.h"
 #include "prism/internal/stringy.h"
 
 #include <stdlib.h>
@@ -16,9 +17,10 @@
 pm_options_t *
 pm_options_new(void) {
     pm_options_t *options = xcalloc(1, sizeof(pm_options_t));
-    if (options == NULL) abort();
+    if (options == NULL) PRISM_OOM();
 
     options->line = 1;
+    options->stack_budget = SIZE_MAX;
     return options;
 }
 
@@ -132,22 +134,22 @@ pm_options_version_set(pm_options_t *options, const char *version, size_t length
     }
 
     if (length == 3) {
-        if (strncmp(version, "3.3", 3) == 0) {
+        if (memcmp(version, "3.3", 3) == 0) {
             options->version = PM_OPTIONS_VERSION_CRUBY_3_3;
             return true;
         }
 
-        if (strncmp(version, "3.4", 3) == 0) {
+        if (memcmp(version, "3.4", 3) == 0) {
             options->version = PM_OPTIONS_VERSION_CRUBY_3_4;
             return true;
         }
 
-        if (strncmp(version, "3.5", 3) == 0 || strncmp(version, "4.0", 3) == 0) {
+        if (memcmp(version, "3.5", 3) == 0 || memcmp(version, "4.0", 3) == 0) {
             options->version = PM_OPTIONS_VERSION_CRUBY_4_0;
             return true;
         }
 
-        if (strncmp(version, "4.1", 3) == 0) {
+        if (memcmp(version, "4.1", 3) == 0) {
             options->version = PM_OPTIONS_VERSION_CRUBY_4_1;
             return true;
         }
@@ -156,29 +158,29 @@ pm_options_version_set(pm_options_t *options, const char *version, size_t length
     }
 
     if (length >= 4 && is_number(version + 4, length - 4)) {
-        if (strncmp(version, "3.3.", 4) == 0) {
+        if (memcmp(version, "3.3.", 4) == 0) {
             options->version = PM_OPTIONS_VERSION_CRUBY_3_3;
             return true;
         }
 
-        if (strncmp(version, "3.4.", 4) == 0) {
+        if (memcmp(version, "3.4.", 4) == 0) {
             options->version = PM_OPTIONS_VERSION_CRUBY_3_4;
             return true;
         }
 
-        if (strncmp(version, "3.5.", 4) == 0 || strncmp(version, "4.0.", 4) == 0) {
+        if (memcmp(version, "3.5.", 4) == 0 || memcmp(version, "4.0.", 4) == 0) {
             options->version = PM_OPTIONS_VERSION_CRUBY_4_0;
             return true;
         }
 
-        if (strncmp(version, "4.1.", 4) == 0) {
+        if (memcmp(version, "4.1.", 4) == 0) {
             options->version = PM_OPTIONS_VERSION_CRUBY_4_1;
             return true;
         }
     }
 
     if (length == 6) {
-        if (strncmp(version, "latest", 6) == 0) {
+        if (memcmp(version, "latest", 6) == 0) {
             options->version = PM_OPTIONS_VERSION_LATEST;
             return true;
         }
@@ -267,6 +269,14 @@ void pm_options_raise_error_set(pm_options_t *options, uint8_t raise_error) {
     options->raise_error = raise_error;
 }
 
+/**
+ * Set the stack_budget option on the given options struct.
+ */
+void
+pm_options_stack_budget_set(pm_options_t *options, size_t stack_budget) {
+    options->stack_budget = stack_budget;
+}
+
 // For some reason, GCC analyzer thinks we're leaking allocated scopes and
 // locals here, even though we definitely aren't. This is a false positive.
 // Ideally we wouldn't need to suppress this.
@@ -312,7 +322,7 @@ pm_options_scope_init(pm_options_scope_t *scope, size_t locals_count) {
     scope->locals_count = locals_count;
     scope->locals = xcalloc(locals_count, sizeof(pm_string_t));
     scope->forwarding = PM_OPTIONS_SCOPE_FORWARDING_NONE;
-    if (scope->locals == NULL) abort();
+    if (scope->locals == NULL) PRISM_OOM();
 }
 
 /**
@@ -383,6 +393,7 @@ pm_options_read_s32(const char *data) {
 void
 pm_options_read(pm_options_t *options, const char *data) {
     options->line = 1; // default
+    options->stack_budget = SIZE_MAX; // default
     if (data == NULL) return;
 
     uint32_t filepath_length = pm_options_read_u32(data);

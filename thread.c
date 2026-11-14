@@ -940,8 +940,9 @@ thread_create_core(VALUE thval, struct thread_create_params *params)
         th->invoke_type = thread_invoke_type_ractor_proc;
         th->ractor = params->g;
         th->ec->ractor_id = rb_ractor_id(th->ractor);
+        th->ec->serial = th->ractor->next_ec_serial++;
         th->ractor->threads.main = th;
-        th->invoke_arg.proc.proc = rb_proc_isolate_bang(params->proc, Qnil);
+        th->invoke_arg.proc.proc = params->proc; // already a shareable copy (see ractor_create)
         th->invoke_arg.proc.args = INT2FIX(RARRAY_LENINT(params->args));
         th->invoke_arg.proc.kw_splat = rb_keyword_given_p();
         break;
@@ -1196,7 +1197,7 @@ rb_thread_create_ractor(rb_ractor_t *r, VALUE args, VALUE proc)
 
     VALUE thval = create_ractor_alloc_thread(r, cr, ec);
 
-    /* Creation can still fail before vm_insert_ractor (an IsolationError, say), and a
+    /* Creation can still fail before vm_insert_ractor (NoMemoryError, say), and a
      * left-over cover would enumerate the dead child's objspace twice and dangle after
      * the merge: on failure hand the objspace to zombie_objspaces under the VM lock,
      * drop the cover, NULL r->objspace. */
@@ -3986,8 +3987,11 @@ rb_thread_setname(VALUE thread, VALUE name)
         name = rb_str_new_frozen(name);
     }
     target_th->name = name;
-    if (threadptr_initialized(target_th) && target_th->has_dedicated_nt) {
-        native_set_another_thread_name(target_th->nt->thread_id, name);
+    if (threadptr_initialized(target_th) && target_th->has_dedicated_nt &&
+        target_th->status != THREAD_KILLED) {
+        // 0 until the new thread records it; thread_do_start names it then
+        rb_nativethread_id_t thread_id = ACCESS_ONCE(rb_nativethread_id_t, target_th->nt->thread_id);
+        if (thread_id) native_set_another_thread_name(thread_id, name);
     }
     return name;
 }

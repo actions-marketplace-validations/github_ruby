@@ -499,16 +499,16 @@ fnmatch(
 VALUE rb_cDir;
 static VALUE sym_directory, sym_link, sym_file, sym_unknown;
 
-#if defined(DT_BLK) || defined(S_IFBLK)
+#if defined(DT_BLK) || (defined(HAVE_DIRFD) && defined(S_IFBLK))
 static VALUE sym_block_device;
 #endif
-#if defined(DT_CHR) || defined(S_IFCHR)
+#if defined(DT_CHR) || (defined(HAVE_DIRFD) && defined(S_IFCHR))
 static VALUE sym_character_device;
 #endif
-#if defined(DT_FIFO) || defined(S_IFIFO)
+#if defined(DT_FIFO) || (defined(HAVE_DIRFD) && defined(S_IFIFO))
 static VALUE sym_fifo;
 #endif
-#if defined(DT_SOCK) || defined(S_IFSOCK)
+#if defined(DT_SOCK) || (defined(HAVE_DIRFD) && defined(S_IFSOCK))
 static VALUE sym_socket;
 #endif
 
@@ -1891,28 +1891,16 @@ sys_enc_warning_in(const char *func, const char *mesg, rb_encoding *enc)
 #define sys_warning(val, enc) \
     ((flags & GLOB_VERBOSE) ? sys_enc_warning_in(RUBY_FUNCTION_NAME_STRING, (val), (enc)) :(void)0)
 
-static inline size_t
-glob_alloc_size(size_t x, size_t y)
-{
-    size_t z;
-    if (rb_mul_size_overflow(x, y, SSIZE_MAX, &z)) {
-        rb_memerror();          /* or...? */
-    }
-    else {
-        return z;
-    }
-}
-
 static inline void *
 glob_alloc_n(size_t x, size_t y)
 {
-    return malloc(glob_alloc_size(x, y));
+    return malloc(rbimpl_size_mul_or_raise(x, y));
 }
 
 static inline void *
 glob_realloc_n(void *p, size_t x, size_t y)
 {
-    return realloc(p, glob_alloc_size(x, y));
+    return realloc(p, rbimpl_size_mul_or_raise(x, y));
 }
 
 #define GLOB_ALLOC(type) ((type *)malloc(sizeof(type)))
@@ -4121,16 +4109,16 @@ Init_Dir(void)
     sym_file = ID2SYM(rb_intern("file"));
     sym_unknown = ID2SYM(rb_intern("unknown"));
 
-#if defined(DT_BLK) || defined(S_IFBLK)
+#if defined(DT_BLK) || (defined(HAVE_DIRFD) && defined(S_IFBLK))
     sym_block_device = ID2SYM(rb_intern("blockSpecial"));
 #endif
-#if defined(DT_CHR) || defined(S_IFCHR)
+#if defined(DT_CHR) || (defined(HAVE_DIRFD) && defined(S_IFCHR))
     sym_character_device = ID2SYM(rb_intern("characterSpecial"));
 #endif
-#if defined(DT_FIFO) || defined(S_IFIFO)
+#if defined(DT_FIFO) || (defined(HAVE_DIRFD) && defined(S_IFIFO))
     sym_fifo = ID2SYM(rb_intern("fifo"));
 #endif
-#if defined(DT_SOCK) || defined(S_IFSOCK)
+#if defined(DT_SOCK) || (defined(HAVE_DIRFD) && defined(S_IFSOCK))
     sym_socket = ID2SYM(rb_intern("socket"));
 #endif
 

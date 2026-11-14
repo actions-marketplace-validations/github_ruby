@@ -1544,6 +1544,7 @@ RUBY_SYMBOL_EXPORT_END
 
 static void flush_string_content(struct parser_params *p, rb_encoding *enc, size_t back);
 static void error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *loc);
+static int pattern_has_capture(struct parser_params *p, NODE *node);
 static void error_duplicate_pattern_key(struct parser_params *p, ID id, const YYLTYPE *loc);
 static VALUE formal_argument_error(struct parser_params*, ID);
 static ID shadowing_lvar(struct parser_params*,ID);
@@ -2819,7 +2820,7 @@ rb_parser_ary_free(rb_parser_t *p, rb_parser_ary_t *ary)
 %type <id>   p_kwrest p_kwnorest p_any_kwrest p_kw_label
 %type <id>   f_no_kwarg f_any_kwrest args_forward excessed_comma nonlocal_var def_name
 %type <ctxt> lex_ctxt begin_defined k_class k_module k_END k_rescue k_ensure after_rescue
-%type <ctxt> p_in_kwarg
+%type <ctxt> p_in_kwarg p_alt_begin
 %type <tbl>  p_lparen p_lbracket p_pktbl p_pvtbl
 %type <num>  max_numparam
 %type <node> numparam
@@ -5464,20 +5465,25 @@ p_as		: p_expr tASSOC p_variable
                 | p_alt
                 ;
 
-p_alt		: p_alt[left] '|'[alt]
+p_alt		: p_alt[left] '|'[alt] p_alt_begin[ctxt] p_expr_basic[right]
                     {
-                        p->ctxt.in_alt_pattern = 1;
-                    }
-                  p_expr_basic[right]
-                    {
-                        if (p->ctxt.capture_in_pattern) {
+                        /* `capture_in_pattern` is only a cheap pre-filter: it is set by any
+                         * binding in the whole `in` clause, so verify the left operand
+                         * actually contains a binding before rejecting (like Prism does). */
+                        if (p->ctxt.capture_in_pattern && pattern_has_capture(p, $left)) {
                             yyerror1(&@alt, "alternative pattern after variable capture");
                         }
-                        p->ctxt.in_alt_pattern = 0;
+                        p->ctxt.in_alt_pattern = $ctxt.in_alt_pattern;
                         $$ = NEW_OR($left, $right, &@$, &@alt);
                     /*% ripper: binary!($:left, ID2VAL(idOr), $:right) %*/
                     }
                 | p_expr_basic
+                ;
+
+p_alt_begin	:   {
+                        $$ = p->ctxt;
+                        p->ctxt.in_alt_pattern = 1;
+                    }
                 ;
 
 p_lparen	: '(' p_pktbl
@@ -5743,6 +5749,7 @@ p_kw_label	: tLABEL
 
 p_kwrest	: kwrest_mark tIDENTIFIER
                     {
+                        error_duplicate_pattern_variable(p, $2, &@2);
                         $$ = $2;
                     /*% ripper: var_field!($:2) %*/
                     }
@@ -7794,7 +7801,7 @@ tok_hex(struct parser_params *p, size_t *numlen)
 {
     int c;
 
-    c = (int)ruby_scan_hex(p->lex.pcur, 2, numlen);
+    c = (int)ruby_scan_digits(p->lex.pcur, 2, 16, numlen, &c);
     if (!*numlen) {
         flush_string_content(p, p->enc, rb_strlen_lit("\\x"));
         yyerror0("invalid hex escape");
@@ -7842,8 +7849,8 @@ tokadd_codepoint(struct parser_params *p, rb_encoding **encp,
                  int regexp_literal, const char *begin)
 {
     const int wide = !begin;
-    size_t numlen;
-    int codepoint = (int)ruby_scan_hex(p->lex.pcur, wide ? p->lex.pend - p->lex.pcur : 4, &numlen);
+    size_t numlen = wide ? p->lex.pend - p->lex.pcur : 4;
+    int ov, codepoint = (int)ruby_scan_digits(p->lex.pcur, numlen, 16, &numlen, &ov);
 
     p->lex.pcur += numlen;
     if (p->lex.strterm == NULL ||
@@ -7926,7 +7933,8 @@ tokadd_utf8(struct parser_params *p, rb_encoding **encp,
              * does its own validation and will catch any issues.
              */
             tokadd(p, open_brace);
-            while (!lex_eol_ptr_p(p, ++p->lex.pcur)) {
+            ++p->lex.pcur;
+            while (!lex_eol_p(p)) {
                 int c = peekc(p);
                 if (c == close_brace) {
                     tokadd(p, c);
@@ -7940,6 +7948,7 @@ tokadd_utf8(struct parser_params *p, rb_encoding **encp,
                     tokadd(p, c);
                     c = *++p->lex.pcur;
                 }
+                ++p->lex.pcur;
                 tokadd_mbchar(p, c);
             }
         }
@@ -8030,7 +8039,8 @@ read_escape(struct parser_params *p, int flags, const char *begin)
       case '0': case '1': case '2': case '3': /* octal constant */
       case '4': case '5': case '6': case '7':
         pushback(p, c);
-        c = (int)ruby_scan_oct(p->lex.pcur, 3, &numlen);
+        int ov;
+        c = (int)ruby_scan_digits(p->lex.pcur, 3, 8, &numlen, &ov);
         p->lex.pcur += numlen;
         return c;
 
@@ -8159,7 +8169,8 @@ tokadd_escape(struct parser_params *p)
       case '0': case '1': case '2': case '3': /* octal constant */
       case '4': case '5': case '6': case '7':
         {
-            ruby_scan_oct(--p->lex.pcur, 3, &numlen);
+            int ov;
+            ruby_scan_digits(--p->lex.pcur, 3, 8, &numlen, &ov);
             if (numlen == 0) goto eof;
             p->lex.pcur += numlen;
             tokcopy(p, (int)numlen + 1);
@@ -10978,6 +10989,7 @@ parser_yylex(struct parser_params *p)
             else {
                 yyerror0("no .<digit> floating literal anymore; put 0 before dot");
             }
+            set_yylval_id(idNULL);
             SET_LEX_STATE(EXPR_END);
             p->lex.ptok = p->lex.pcur;
             goto retry;
@@ -14827,6 +14839,39 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
     else {
         p->ctxt.capture_in_pattern = 1;
         st_insert(p->pvtbl, (st_data_t)id, 0);
+    }
+}
+
+/* Does the pattern node bind any (non-private) local variable? */
+static int
+pattern_has_capture(struct parser_params *p, NODE *node)
+{
+    if (!node || node == NODE_SPECIAL_NO_NAME_REST || node == NODE_SPECIAL_NO_REST_KEYWORD) return 0;
+    switch (nd_type(node)) {
+      case NODE_LASGN:
+        return !is_private_local_id(p, RNODE_LASGN(node)->nd_vid);
+      case NODE_DASGN:
+        return !is_private_local_id(p, RNODE_DASGN(node)->nd_vid);
+      case NODE_LIST:
+        for (; node; node = RNODE_LIST(node)->nd_next) {
+            if (pattern_has_capture(p, RNODE_LIST(node)->nd_head)) return 1;
+        }
+        return 0;
+      case NODE_HASH: /* `pattern => var` and hash pattern key/value list */
+        return pattern_has_capture(p, RNODE_HASH(node)->nd_head);
+      case NODE_ARYPTN:
+        return pattern_has_capture(p, RNODE_ARYPTN(node)->pre_args) ||
+            pattern_has_capture(p, RNODE_ARYPTN(node)->rest_arg) ||
+            pattern_has_capture(p, RNODE_ARYPTN(node)->post_args);
+      case NODE_FNDPTN:
+        return pattern_has_capture(p, RNODE_FNDPTN(node)->pre_rest_arg) ||
+            pattern_has_capture(p, RNODE_FNDPTN(node)->args) ||
+            pattern_has_capture(p, RNODE_FNDPTN(node)->post_rest_arg);
+      case NODE_HSHPTN:
+        return pattern_has_capture(p, RNODE_HSHPTN(node)->nd_pkwargs) ||
+            pattern_has_capture(p, RNODE_HSHPTN(node)->nd_pkwrestarg);
+      default: /* values, constants, pins (`^x`, `^(expr)`) bind nothing */
+        return 0;
     }
 }
 

@@ -49,10 +49,16 @@ class TestYJIT < Test::Unit::TestCase
   def test_command_line_switches
     assert_in_out_err('--yjit-', '', [], /invalid option --yjit-/)
     assert_in_out_err('--yjithello', '', [], /invalid option --yjithello/)
-    limit = /mswin/ =~ RUBY_PLATFORM ? 3 : 5
+    limit = /x64-mswin/ =~ RUBY_PLATFORM ? 3 : 5
     assert_in_out_err("--yjit-temp-regs=#{limit + 1}", '', [], /--yjit-temp-regs must be <= #{limit}\n.*invalid YJIT option 'temp-regs=#{limit + 1}'/m)
     #assert_in_out_err('--yjit-call-threshold', '', [], /--yjit-call-threshold needs an argument/)
     #assert_in_out_err('--yjit-call-threshold=', '', [], /--yjit-call-threshold needs an argument/)
+  end
+
+  def test_exec_mem_size_rejects_sizes_that_overflow_u32
+    # 4095 MiB is the largest size whose byte count fits in u32.
+    assert_in_out_err(%w[--yjit --yjit-exec-mem-size=4095 -e] + ['p RubyVM::YJIT.enabled?'], '', ['true'], [])
+    assert_in_out_err(%w[--yjit-exec-mem-size=4096 -e] + [''], '', [], /invalid YJIT option 'exec-mem-size=4096'/)
   end
 
   def test_perf_map_on_windows
@@ -1523,6 +1529,22 @@ class TestYJIT < Test::Unit::TestCase
         a1=a2=a3=a4=a5=a6=a7=a8=a9=a10=a11=a12=a13=a14=a15=a16=a17=a18=a19=a20=a21=a22=a23=a24=a25=a26=a27=a28=a29=a30 = :ok
         a30
       end
+    RUBY
+  end
+
+  def test_invokeblock_ifunc_keywords
+    assert_compiles(<<~'RUBY', result: [[[[], {key: 1}], [[], {key: 2}]], [[[], {key: 3}]]])
+      class Items
+        include Enumerable
+        def each
+          i = 1
+          while i <= 3
+            yield [], key: i
+            i += 1
+          end
+        end
+      end
+      Items.new.each_slice(2).to_a
     RUBY
   end
 

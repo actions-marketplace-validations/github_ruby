@@ -69,24 +69,29 @@ Note: We're only listing outstanding class updates.
 
 * GC
 
-    * `GC.stat` accepts `scope: :ractor` (the default), `scope: :local`
-      (a synonym for `:ractor`), and `scope: :global`.
-      With the default collector, the global scope reports cumulative collection
-      counts and measured marking/sweeping CPU time across Ractors, including
-      history from destroyed object spaces, without requesting a stop-the-world
-      snapshot. Unscoped `GC.stat`, `GC.count`, and `GC.total_time` retain their
-      current-Ractor behavior.
+    * `GC.stat` accepts a `process:` keyword. `GC.stat` and
+      `GC.stat(process: false)` report the current Ractor's object space.
+      With the default collector, `GC.stat(process: true)` reports cumulative
+      collection counts and measured marking/sweeping CPU time across Ractors,
+      including history from destroyed object spaces, without requesting a
+      stop-the-world snapshot. It also reports the `:page_pool_arenas`,
+      `:page_pool_arenas_freed`, `:page_pool_total_pages` and
+      `:page_pool_discarded_pages` keys, which the Ractor data does not
+      include. `GC.count` and `GC.total_time` retain their current-Ractor
+      behavior.
     * `GC.stat` reports a new key, `:global_gc_count`: the number of
-      stop-the-world global garbage collection cycles the current Ractor
-      initiated. Each global collection is attributed to exactly one Ractor,
-      so the values sum across Ractors. `GC.stat(:global_gc_count,
-      scope: :global)` reports the process total, including the counts of
-      terminated Ractors.
+      stop-the-world global garbage collection cycles that collected the
+      current Ractor's heap, whichever Ractor started them. The new key
+      `:global_gc_invocation_count` reports the global collections that the
+      current Ractor started. `GC.stat(:global_gc_count, process: true)`
+      reports the number of global collections in the process, including
+      those started by terminated Ractors.
     * A global garbage collection is not counted in `:major_gc_count`.
       `:count` equals `:minor_gc_count` plus `:major_gc_count` plus
-      `:global_gc_count` in both scopes. When another Ractor's object space
-      exists, including one left by a terminated Ractor that is not yet
-      absorbed, or one was absorbed since the last global collection,
+      `:global_gc_count` in both the Ractor and the process data. In the
+      process data each global collection counts once. When another Ractor's
+      object space exists, including one left by a terminated Ractor that is
+      not yet absorbed, or one was absorbed since the last global collection,
       `GC.start` runs a global collection by default, so it increments
       `:global_gc_count` rather than `:major_gc_count`; pass `global: false`
       for a local major collection.
@@ -151,6 +156,11 @@ Note: We're only listing outstanding class updates.
       [[Feature #22205]]
 
 * Ractor
+
+    * `Ractor.new` now isolates its block the way `Ractor.shareable_proc`
+      does: the block may read outer local variables that are never reassigned
+      and refer to shareable objects, instead of raising
+      `Ractor::IsolationError` for any outer variable.  [[Feature #22444]]
 
     * `Ractor::Port#receive`, `Ractor.receive` and `Ractor.select` accept a
       `timeout:` keyword argument (in seconds) and return `nil` once it passes.
@@ -237,8 +247,8 @@ releases.
 
 ### The following bundled gems are promoted from default gems.
 
-* prism 1.9.0
-  * 1.7.0 to [v1.8.0][prism-v1.8.0], [v1.8.1][prism-v1.8.1], [v1.9.0][prism-v1.9.0]
+* prism 2.1.0
+  * 1.7.0 to [v1.8.0][prism-v1.8.0], [v1.8.1][prism-v1.8.1], [v1.9.0][prism-v1.9.0], [v2.0.0.rc1][prism-v2.0.0.rc1], [v2.0.0.rc2][prism-v2.0.0.rc2], [v2.0.0][prism-v2.0.0], [v2.1.0][prism-v2.1.0]
 * tsort 0.2.0
 * win32-registry 0.1.2
 
@@ -254,9 +264,9 @@ They are still available on rubygems.org and can be installed with
 
 ### The following default gems are updated.
 
-* RubyGems 4.1.0.beta2
-  * 4.0.3 to [v4.0.4][RubyGems-v4.0.4], [v4.0.5][RubyGems-v4.0.5], [v4.0.6][RubyGems-v4.0.6], [v4.0.7][RubyGems-v4.0.7], [v4.0.8][RubyGems-v4.0.8], [v4.0.9][RubyGems-v4.0.9], [v4.0.10][RubyGems-v4.0.10], [v4.0.11][RubyGems-v4.0.11], [v4.0.12][RubyGems-v4.0.12], [v4.0.13][RubyGems-v4.0.13], [v4.0.14][RubyGems-v4.0.14], [v4.0.15][RubyGems-v4.0.15], [v4.0.16][RubyGems-v4.0.16], [v4.0.17][RubyGems-v4.0.17], [v4.0.18][RubyGems-v4.0.18], [v4.0.19][RubyGems-v4.0.19], [v4.0.20][RubyGems-v4.0.20], [v4.0.21][RubyGems-v4.0.21], [v4.0.22][RubyGems-v4.0.22], [v4.0.23][RubyGems-v4.0.23], [v4.1.0.beta1][RubyGems-v4.1.0.beta1], [v4.1.0.beta2][RubyGems-v4.1.0.beta2]
-* bundler 4.1.0.beta2
+* RubyGems 4.1.0.beta3
+  * 4.0.3 to [v4.0.4][RubyGems-v4.0.4], [v4.0.5][RubyGems-v4.0.5], [v4.0.6][RubyGems-v4.0.6], [v4.0.7][RubyGems-v4.0.7], [v4.0.8][RubyGems-v4.0.8], [v4.0.9][RubyGems-v4.0.9], [v4.0.10][RubyGems-v4.0.10], [v4.0.11][RubyGems-v4.0.11], [v4.0.12][RubyGems-v4.0.12], [v4.0.13][RubyGems-v4.0.13], [v4.0.14][RubyGems-v4.0.14], [v4.0.15][RubyGems-v4.0.15], [v4.0.16][RubyGems-v4.0.16], [v4.0.17][RubyGems-v4.0.17], [v4.0.18][RubyGems-v4.0.18], [v4.0.19][RubyGems-v4.0.19], [v4.0.20][RubyGems-v4.0.20], [v4.0.21][RubyGems-v4.0.21], [v4.0.22][RubyGems-v4.0.22], [v4.0.23][RubyGems-v4.0.23], [v4.0.24][RubyGems-v4.0.24], [v4.1.0.beta1][RubyGems-v4.1.0.beta1], [v4.1.0.beta2][RubyGems-v4.1.0.beta2], [v4.1.0.beta3][RubyGems-v4.1.0.beta3]
+* bundler 4.1.0.beta3
   * 4.0.3 to [v4.0.4][bundler-v4.0.4], [v4.0.5][bundler-v4.0.5], [v4.0.6][bundler-v4.0.6], [v4.0.7][bundler-v4.0.7], [v4.0.8][bundler-v4.0.8], [v4.0.9][bundler-v4.0.9], [v4.0.10][bundler-v4.0.10], [v4.0.11][bundler-v4.0.11], [v4.0.12][bundler-v4.0.12], [v4.0.13][bundler-v4.0.13], [v4.0.14][bundler-v4.0.14], [v4.0.15][bundler-v4.0.15], [v4.0.16][bundler-v4.0.16], [v4.0.17][bundler-v4.0.17]
 * date 3.6.0
   * 3.5.1 to [v3.6.0][date-v3.6.0]
@@ -271,8 +281,8 @@ They are still available on rubygems.org and can be installed with
   * 1.4.6 to [v1.5.0][etc-v1.5.0]
 * fileutils 1.8.1
   * 1.8.0 to [v1.8.1][fileutils-v1.8.1]
-* io-console 0.9.4
-  * 0.8.2 to [v0.9.0][io-console-v0.9.0], [v0.9.1][io-console-v0.9.1], [v0.9.2][io-console-v0.9.2], [v0.9.3][io-console-v0.9.3], [v0.9.4][io-console-v0.9.4]
+* io-console 0.9.5
+  * 0.8.2 to [v0.9.0][io-console-v0.9.0], [v0.9.1][io-console-v0.9.1], [v0.9.2][io-console-v0.9.2], [v0.9.3][io-console-v0.9.3], [v0.9.4][io-console-v0.9.4], [v0.9.5][io-console-v0.9.5]
 * io-wait 999.999.999
 * ipaddr 1.3.0
   * 1.2.8 to [v1.2.9][ipaddr-v1.2.9], [v1.3.0][ipaddr-v1.3.0]
@@ -313,7 +323,7 @@ They are still available on rubygems.org and can be installed with
 
 ### The following bundled gems are updated.
 
-* minitest 6.0.6
+* minitest 6.1.0
 * power_assert 3.1.0
   * 3.0.1 to [v3.1.0][power_assert-v3.1.0]
 * rake 13.4.2
@@ -338,18 +348,18 @@ They are still available on rubygems.org and can be installed with
   * 0.2.0 to [v0.3.0][nkf-v0.3.0]
 * syslog 0.4.0
   * 0.3.0 to [v0.4.0][syslog-v0.4.0]
-* csv 3.3.6
+* csv 3.3.7
   * 3.3.5 to [v3.3.6][csv-v3.3.6]
-* repl_type_completor 0.1.16
+* repl_type_completor 0.1.17
   * 0.1.12 to [v0.1.13][repl_type_completor-v0.1.13], [v0.1.14][repl_type_completor-v0.1.14], [v0.1.15][repl_type_completor-v0.1.15], [v0.1.16][repl_type_completor-v0.1.16]
-* pstore 0.2.1
+* pstore 0.3.0
   * 0.2.0 to [v0.2.1][pstore-v0.2.1]
 * rdoc 8.1.0
   * 7.0.3 to [v7.0.4][rdoc-v7.0.4], [v7.1.0][rdoc-v7.1.0], [v7.2.0][rdoc-v7.2.0], [v8.0.0][rdoc-v8.0.0], [v8.1.0][rdoc-v8.1.0]
 * win32ole 1.9.3
   * 1.9.2 to [v1.9.3][win32ole-v1.9.3]
-* irb 1.18.0
-  * 1.16.0 to [v1.17.0][irb-v1.17.0], [v1.18.0][irb-v1.18.0]
+* irb 1.19.0
+  * 1.16.0 to [v1.17.0][irb-v1.17.0], [v1.18.0][irb-v1.18.0], [v1.19.0][irb-v1.19.0]
 * reline 0.7.0
   * 0.6.3 to [v0.7.0][reline-v0.7.0]
 
@@ -456,17 +466,23 @@ Ruby 4.0 bundled RubyGems and Bundler version 4. see the following links for det
 
 * Socket
 
+    * `TCPSocket.new` now connects through Happy Eyeballs Version 2 on
+      mswin as well, so a host that answers with both an IPv6 and an IPv4
+      address no longer waits for the IPv6 attempt to time out. When it
+      resolves the IPv6 and IPv4 addresses in parallel, the hostname
+      resolution, which used to ignore `resolv_timeout` and `open_timeout`
+      there, now raises `IO::TimeoutError` once the timeout expires.
+
     * On Windows, a connection that is refused or unreachable now raises the
       matching `Errno` class as soon as Winsock reports it, instead of
       `Errno::ETIMEDOUT` once the whole `connect_timeout` has passed. Code
       rescuing `Errno::ETIMEDOUT` there has to rescue the real error instead.
+      [[Bug #18661]]
 
     * On Windows, `BasicSocket#getsockopt(:SOCKET, :ERROR)` now reports an
       errno as it does on the other platforms, instead of the raw WinSock
       error code. Code comparing it with a `WSAE*` value has to compare it
-      with the matching `Errno::*::Errno` instead.
-
-    [[Bug #18661]]
+      with the matching `Errno::*::Errno` instead. [[Bug #18661]]
 
 ## C API updates
 
@@ -538,6 +554,12 @@ Ruby 4.0 bundled RubyGems and Bundler version 4. see the following links for det
 * `rb_len2long` is added to convert an `rb_len_t` to `long`, raising
   `RangeError` via the new `rb_out_of_long` when it does not fit, for
   extensions that keep a length in `long`. [[Feature #22400]]
+
+### Atomic operations
+
+* `RUBY_ATOMIC_SIZE_LOAD` is added as the `size_t` counterpart of
+  `RUBY_ATOMIC_LOAD`, alongside the existing `RUBY_ATOMIC_SIZE_ADD`,
+  `RUBY_ATOMIC_SIZE_SUB`, `RUBY_ATOMIC_SIZE_CAS` and `RUBY_ATOMIC_SIZE_EXCHANGE`.
 
 ### Removed APIs
 
@@ -694,10 +716,10 @@ A lot of work has gone into making Ractors more stable, performant, and usable. 
 
 ### YJIT
 
-* YJIT now supports Windows (mswin) on x64 CPUs.  Configure with
+* YJIT now supports Windows (mswin) on x64 and arm64 CPUs.  Configure with
   `win32\configure.bat --enable-yjit`, which requires `rustc` with the
-  `x86_64-pc-windows-msvc` target.  Only the release build is supported,
-  and MinGW is not.  [[Feature #18439]]
+  `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc` target.  Only the
+  release build is supported, and MinGW is not.  [[Feature #18439]]
 * Add `RubyVM::YJIT.max_compile_time_ns` and `RubyVM::YJIT.max_compile_time_ns=`
   to give YJIT a compilation time budget. When `RubyVM::YJIT.total_compile_time_ns`
   exceeds it, YJIT pauses compilation until the budget is raised, which
@@ -742,11 +764,16 @@ A lot of work has gone into making Ractors more stable, performant, and usable. 
 [Feature #22309]: https://bugs.ruby-lang.org/issues/22309
 [Feature #22400]: https://bugs.ruby-lang.org/issues/22400
 [Feature #22441]: https://bugs.ruby-lang.org/issues/22441
+[Feature #22444]: https://bugs.ruby-lang.org/issues/22444
 [PR #17201]: https://github.com/ruby/ruby/pull/17201
 [GH-psych #805]: https://github.com/ruby/psych/pull/805
 [prism-v1.8.0]: https://github.com/ruby/prism/releases/tag/v1.8.0
 [prism-v1.8.1]: https://github.com/ruby/prism/releases/tag/v1.8.1
 [prism-v1.9.0]: https://github.com/ruby/prism/releases/tag/v1.9.0
+[prism-v2.0.0.rc1]: https://github.com/ruby/prism/releases/tag/v2.0.0.rc1
+[prism-v2.0.0.rc2]: https://github.com/ruby/prism/releases/tag/v2.0.0.rc2
+[prism-v2.0.0]: https://github.com/ruby/prism/releases/tag/v2.0.0
+[prism-v2.1.0]: https://github.com/ruby/prism/releases/tag/v2.1.0
 [RubyGems-v4.0.4]: https://github.com/rubygems/rubygems/releases/tag/v4.0.4
 [RubyGems-v4.0.5]: https://github.com/rubygems/rubygems/releases/tag/v4.0.5
 [RubyGems-v4.0.6]: https://github.com/rubygems/rubygems/releases/tag/v4.0.6
@@ -767,8 +794,10 @@ A lot of work has gone into making Ractors more stable, performant, and usable. 
 [RubyGems-v4.0.21]: https://github.com/rubygems/rubygems/releases/tag/v4.0.21
 [RubyGems-v4.0.22]: https://github.com/rubygems/rubygems/releases/tag/v4.0.22
 [RubyGems-v4.0.23]: https://github.com/rubygems/rubygems/releases/tag/v4.0.23
+[RubyGems-v4.0.24]: https://github.com/rubygems/rubygems/releases/tag/v4.0.24
 [RubyGems-v4.1.0.beta1]: https://github.com/rubygems/rubygems/releases/tag/v4.1.0.beta1
 [RubyGems-v4.1.0.beta2]: https://github.com/rubygems/rubygems/releases/tag/v4.1.0.beta2
+[RubyGems-v4.1.0.beta3]: https://github.com/rubygems/rubygems/releases/tag/v4.1.0.beta3
 [bundler-v4.0.4]: https://github.com/rubygems/rubygems/releases/tag/bundler-v4.0.4
 [bundler-v4.0.5]: https://github.com/rubygems/rubygems/releases/tag/bundler-v4.0.5
 [bundler-v4.0.6]: https://github.com/rubygems/rubygems/releases/tag/bundler-v4.0.6
@@ -800,6 +829,7 @@ A lot of work has gone into making Ractors more stable, performant, and usable. 
 [io-console-v0.9.2]: https://github.com/ruby/io-console/releases/tag/v0.9.2
 [io-console-v0.9.3]: https://github.com/ruby/io-console/releases/tag/v0.9.3
 [io-console-v0.9.4]: https://github.com/ruby/io-console/releases/tag/v0.9.4
+[io-console-v0.9.5]: https://github.com/ruby/io-console/releases/tag/v0.9.5
 [ipaddr-v1.2.9]: https://github.com/ruby/ipaddr/releases/tag/v1.2.9
 [ipaddr-v1.3.0]: https://github.com/ruby/ipaddr/releases/tag/v1.3.0
 [json-v2.18.1]: https://github.com/ruby/json/releases/tag/v2.18.1
@@ -902,4 +932,5 @@ A lot of work has gone into making Ractors more stable, performant, and usable. 
 [win32ole-v1.9.3]: https://github.com/ruby/win32ole/releases/tag/v1.9.3
 [irb-v1.17.0]: https://github.com/ruby/irb/releases/tag/v1.17.0
 [irb-v1.18.0]: https://github.com/ruby/irb/releases/tag/v1.18.0
+[irb-v1.19.0]: https://github.com/ruby/irb/releases/tag/v1.19.0
 [reline-v0.7.0]: https://github.com/ruby/reline/releases/tag/v0.7.0

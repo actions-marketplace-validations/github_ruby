@@ -28,6 +28,39 @@ class TestRubyOptimization < Test::Unit::TestCase
     end;
   end
 
+  # Once a second Ractor exists, methods are defined under the VM lock, and the
+  # warning has to wait until it is released: Warning.warn can run Ruby code.
+  def assert_performance_warning_after_ractor(line, code)
+    assert_in_out_err([], "#{<<-"begin;"}\n#{<<~"end;"}", [], ["-:#{line}: warning: Redefining 'Integer#+' disables interpreter and JIT optimizations"])
+    begin;
+      Warning[:experimental] = false
+      Warning[:performance] = true
+      Ractor.new {}.join
+      #{code}
+    end;
+  end
+
+  def test_performance_warning_after_ractor_created
+    assert_performance_warning_after_ractor(6, <<~'RUBY')
+      class Integer
+        undef +
+        def +(other) = other
+      end
+    RUBY
+  end
+
+  def test_performance_warning_after_ractor_created_refinement
+    assert_performance_warning_after_ractor(5, <<~'RUBY')
+      Module.new { refine(Integer) { def +(other) = other } }
+    RUBY
+  end
+
+  def test_performance_warning_after_ractor_created_prepend
+    assert_performance_warning_after_ractor(5, <<~'RUBY')
+      Integer.prepend(Module.new { def +(other) = other })
+    RUBY
+  end
+
   def disasm(name)
     RubyVM::InstructionSequence.of(method(name)).disasm
   end
@@ -60,6 +93,13 @@ class TestRubyOptimization < Test::Unit::TestCase
     assert_equal 1, 8 % 7
     assert_redefine_method('Integer', '%', 'assert_equal 7, 8 % 7')
     assert_performance_warning('Integer', '%')
+  end
+
+  def test_fixnum_eq
+    assert_equal true, 1 == 1
+    assert_equal true, 1 == 1.0
+    assert_redefine_method('Integer', '==', 'assert_equal 2, 1 == 2')
+    assert_performance_warning('Integer', '==')
   end
 
   def test_fixnum_lt
@@ -110,6 +150,14 @@ class TestRubyOptimization < Test::Unit::TestCase
     assert_performance_warning('Float', '/')
   end
 
+  def test_float_eq
+    assert_equal true, 1 == 1.0
+    assert_equal true, 1.0 == 1
+    assert_equal false, Float::NAN == Float::NAN
+    assert_redefine_method('Float', '==', 'assert_equal 2.2, 1.1 == 2.2')
+    assert_performance_warning('Float', '==')
+  end
+
   def test_float_lt
     assert_equal true, 1.1 < 2.2
     assert_redefine_method('Float', '<', 'assert_equal 2.2, 1.1 < 2.2')
@@ -132,6 +180,13 @@ class TestRubyOptimization < Test::Unit::TestCase
     assert_equal false, 1.1 >= 2.2
     assert_redefine_method('Float', '>=', 'assert_equal 2.2, 1.1 >= 2.2')
     assert_performance_warning('Float', '>=')
+  end
+
+  def test_string_eq
+    assert_equal true, "a" == "a"
+    assert_equal true, "a".freeze == "a".freeze
+    assert_redefine_method('String', '==', 'assert_equal "b", "a".freeze == "b".freeze')
+    assert_performance_warning('String', '==')
   end
 
   def test_string_length
@@ -187,6 +242,12 @@ class TestRubyOptimization < Test::Unit::TestCase
     assert_performance_warning('String', '-@')
   end
 
+  def test_sym_eq
+    assert_equal true, :a == :a
+    assert_redefine_method('Symbol', '==', 'assert_equal :b, :a == :b')
+    assert_performance_warning('Symbol', '==')
+  end
+
   def test_array_min
     assert_equal 1, [1, 2, 4].min
     assert_redefine_method('Array', 'min', 'assert_nil([1, 2, 4].min)')
@@ -203,6 +264,24 @@ class TestRubyOptimization < Test::Unit::TestCase
 
   def test_array_hash
     assert_performance_warning('Array', 'hash')
+  end
+
+  def test_nil_eq
+    assert_equal true, nil == nil
+    assert_redefine_method('NilClass', '==', 'assert_equal 1, nil == 1')
+    assert_performance_warning('NilClass', '==')
+  end
+
+  def test_true_eq
+    assert_equal true, true == true
+    assert_redefine_method('TrueClass', '==', 'assert_equal 1, true == 1')
+    assert_performance_warning('TrueClass', '==')
+  end
+
+  def test_false_eq
+    assert_equal true, false == false
+    assert_redefine_method('FalseClass', '==', 'assert_equal 1, false == 1')
+    assert_performance_warning('FalseClass', '==')
   end
 
   def test_trace_optimized_methods
@@ -383,6 +462,24 @@ class TestRubyOptimization < Test::Unit::TestCase
       assert_nil h["foo"]
     end;
     assert_performance_warning('Hash', '[]=')
+  end
+
+  def test_hash_new
+    assert_equal({}, Hash.new)
+    assert_separately([], "#{<<-"begin;"}\n#{<<~"end;"}")
+    begin;
+      class << Hash
+        undef new
+        def new(*) = :redefined
+      end
+      assert_equal(:redefined, Hash.new)
+      assert_equal(:redefined, Hash.new(capacity: 3))
+    end;
+    assert_separately([], "#{<<-"begin;"}\n#{<<~"end;"}")
+    begin;
+      Hash.singleton_class.prepend(Module.new { def new(*) = :prepended })
+      assert_equal(:prepended, Hash.new)
+    end;
   end
 
   class MyObj
