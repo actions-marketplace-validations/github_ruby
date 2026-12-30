@@ -91,6 +91,7 @@ typedef struct {
 rb_symbols_t ruby_global_symbols = {
     .next_id = tNEXT_ID,
 };
+RUBY_DEBUG_EXPORT(ruby_debug_global_symbols, ruby_global_symbols)
 
 struct sym_set_static_sym_entry {
     VALUE sym;
@@ -830,7 +831,7 @@ rb_enc_symname_type(const char *name, rb_len_t len, rb_encoding *enc, unsigned i
         if (m >= e || (*m != '_' && !ISALPHA(*m) && ISASCII(*m))) {
             if (len > 1 && *(e-1) == '=') {
                 type = rb_enc_symname_type(name, len-1, enc, allowed_attrset);
-                if (allowed_attrset & (1U << type)) return ID_ATTRSET;
+                if (type != -1 && (allowed_attrset & (1U << type))) return ID_ATTRSET;
             }
             return -1;
         }
@@ -909,7 +910,7 @@ rb_static_id_valid_p(ID id)
 }
 
 static inline ID
-rb_id_serial_to_id(rb_id_serial_t num)
+id_serial_to_id(rb_id_serial_t num)
 {
     if (is_notop_id((ID)num)) {
         struct sym_id_entry *entry = get_id_serial_entry(num);
@@ -923,6 +924,12 @@ rb_id_serial_to_id(rb_id_serial_t num)
     else {
         return (ID)num;
     }
+}
+
+ID
+rb_id_serial_to_id(rb_id_serial_t num)
+{
+    return id_serial_to_id(num);
 }
 
 static ID
@@ -1134,6 +1141,7 @@ rb_sym2id(VALUE sym)
 VALUE
 rb_id2sym(ID x)
 {
+    RUBY_ASSERT(x != 0);
     if (!DYNAMIC_ID_P(x)) return STATIC_ID2SYM(x);
     return get_id_sym(x);
 }

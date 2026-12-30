@@ -294,6 +294,66 @@ class TestISeq < Test::Unit::TestCase
     assert_equal(line+1, iseq.first_lineno)
   end
 
+  def test_location_override
+    source = '[__FILE__, __dir__]'
+    assert_equal iseq_eval(source, "original", "/original-realpath/file.rb"), load_iseq_eval(source, "original", "/original-realpath/file.rb")
+    assert_equal iseq_eval(source, "override"), load_iseq_eval(source, "override")
+    assert_equal iseq_eval(source), load_iseq_eval(source)
+
+    source = <<~'RUBY'
+      # shareable_constant_value: literal
+      [__FILE__]
+    RUBY
+
+    assert_equal iseq_eval(source, "original", "/original-realpath/file.rb"), load_iseq_eval(source, "original", "/original-realpath/file.rb")
+    assert_equal iseq_eval(source, "override"), load_iseq_eval(source, "override")
+    assert_equal iseq_eval(source), load_iseq_eval(source)
+  end
+
+  def test_location_override_nested
+    source = <<~'RUBY'
+      o = Object.new
+      def o.m = [__FILE__, __dir__, caller_locations(0, 1)[0].path]
+      o.m + proc { [__FILE__, __dir__] }.call
+    RUBY
+    assert_equal iseq_eval(source, "/override/file.rb"), load_iseq_eval(source, "/override/file.rb")
+  end
+
+  def test_constant_cache_dedup
+    references = ['Foo', '::Foo', 'Foo::Bar', '::Foo::Bar']
+
+    repeat = 4
+    src = "[#{(references * repeat).join(', ')}]"
+    iseq = ISeq.compile(src)
+    ic_indexes = iseq.disasm.scan(/ <ic:(\d+) /).map { |m| Integer(m.first) }
+    assert_equal [0, 1, 2, 3] * repeat, ic_indexes
+
+    iseq = ISeq.load_from_binary(iseq_to_binary(iseq))
+    ic_indexes = iseq.disasm.scan(/ <ic:(\d+) /).map { |m| Integer(m.first) }
+    assert_equal [0, 1, 2, 3] * repeat, ic_indexes
+
+    repeat = 16
+    src = "[#{(references * repeat).join(', ')}]"
+    iseq = ISeq.compile(src)
+    ic_indexes = iseq.disasm.scan(/ <ic:(\d+) /).map { |m| Integer(m.first) }
+    assert_equal [0, 1, 2, 3] * repeat, ic_indexes
+
+    iseq = ISeq.load_from_binary(iseq_to_binary(iseq))
+    ic_indexes = iseq.disasm.scan(/ <ic:(\d+) /).map { |m| Integer(m.first) }
+    assert_equal [0, 1, 2, 3] * repeat, ic_indexes
+  end
+
+  def iseq_eval(source, ...)
+    iseq = ISeq.compile(source, ...)
+    iseq.eval
+  end
+
+  def load_iseq_eval(source, ...)
+    binary = iseq_to_binary(ISeq.compile(source))
+    iseq = ISeq.load_from_binary(binary, ...)
+    iseq.eval
+  end
+
   def test_label_fstring
     c = Class.new{ def foobar() end }
 
@@ -835,12 +895,22 @@ class TestISeq < Test::Unit::TestCase
     [
       proc{},
       method(:test_iseq_of),
+      method(:test_iseq_of).to_proc,
       RubyVM::InstructionSequence.compile("p 1", __FILE__),
       begin; raise "error"; rescue => error; error.backtrace_locations[0]; end
     ].each{|src|
       iseq = RubyVM::InstructionSequence.of(src)
       assert_equal __FILE__, iseq.path
     }
+  end
+
+  def test_iseq_of_method_proc
+    iseq = RubyVM::InstructionSequence.of(method(:test_iseq_of_method_proc).to_proc)
+    assert_equal RubyVM::InstructionSequence.of(method(:test_iseq_of_method_proc)).disasm, iseq.disasm
+    assert_equal "test_iseq_of_method_proc", iseq.label
+
+    assert_nil RubyVM::InstructionSequence.of([].method(:<<).to_proc)
+    assert_nil RubyVM::InstructionSequence.of(:to_s.to_proc)
   end
 
   def test_iseq_builtin_to_a
@@ -919,6 +989,16 @@ class TestISeq < Test::Unit::TestCase
     assert_not_match(/^\d+ putnil\s*\n\d+ jump\s+\d+/m, disasm)
   end
 
+  def test_nested_next_in_loop_condition
+    assert_in_out_err([], <<~'RUBY', ["2"], [], "[Bug #22645]", success: true)
+      iterations = 0
+      until (iterations += 1) >= 2 || /#{next "#{next}"}/ =~ ""
+        raise "unexpected loop body"
+      end
+      puts iterations
+    RUBY
+  end
+
   def test_short_circuited_break_in_ensure
     assert_in_out_err(["--parser=parse.y"], <<~'RUBY', %w[OK], success: true)
       while false
@@ -945,6 +1025,46 @@ class TestISeq < Test::Unit::TestCase
       end
       m rescue p $!
     RUBY
+  end
+
+  def test_return_in_argument_with_rescue_and_ensure
+    source = <<~RUBY
+      runner = Class.new do
+        def run(events)
+          events.push(begin
+            return :returned
+          rescue StandardError
+            events << :rescued
+          ensure
+            events << :ensured
+          end)
+          :unreachable
+        end
+      end.new
+
+      events = []
+      [runner.run(events), events]
+    RUBY
+
+    each_compiler(source) do |iseq|
+      assert_equal([:returned, [:ensured]], iseq.eval)
+    end
+  end
+
+  def test_break_in_ensure_overrides_return_in_loop
+    source = <<~RUBY
+      Array.[](:before, (while true
+        begin
+          return
+        ensure
+          break :after
+        end
+      end))
+    RUBY
+
+    each_compiler(source) do |iseq|
+      assert_equal([:before, :after], iseq.eval)
+    end
   end
 
   def test_unreachable_syntax_error
@@ -1081,6 +1201,57 @@ class TestISeq < Test::Unit::TestCase
   def test_compile_empty_under_gc_stress
     EnvUtil.under_gc_stress do
       RubyVM::InstructionSequence.compile_file(File::NULL)
+    end
+  end
+
+  def test_compile_splat_keyword_hash
+    assert_valid_syntax(source = "#{<<-"{#"}\n#{<<-'};'}", parser: :*)
+    {#
+      m c, *[s:], *[*y]
+    };
+
+    source = %[#{<<-"{#"}\n#{<<-"};"}]
+    {#
+      Class.new do
+        def m(*args) = args
+        def c = :c
+        def s = :s
+        def y = [:y]
+        def run = #{source}
+      end.new.run
+    };
+
+    each_compiler(source) do |iseq|
+      assert_kind_of ISeq, iseq
+      assert_equal [:c, {s: :s}, :y], iseq.eval
+    end
+  end
+
+  def test_compile_invalid_yield_in_defined_until
+    assert_syntax_error("#{<<-"{#"}\n#{<<-'};'}", /Invalid yield/)
+    {#
+      a
+      return defined? -(1until yield)
+    };
+  end
+
+  def test_compile_invalid_yield_in_ensure_head
+    assert_syntax_error("#{<<-"{#"}\n#{<<-'};'}", /Invalid yield/)
+    {#
+      while true
+        foo(begin
+          1 until yield
+        ensure
+          nil
+        end)
+        break
+      end
+    };
+  end
+
+  def each_compiler(src)
+    COMPILE_METHODS.each do |compile|
+      yield ISeq.__send__("compile_#{compile}", src)
     end
   end
 end

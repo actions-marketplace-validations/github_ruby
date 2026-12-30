@@ -284,6 +284,7 @@ make_counters! {
         send_fallback_super_call_with_block,
         send_fallback_super_from_block,
         send_fallback_super_class_not_found,
+        send_fallback_super_from_refinement,
         send_fallback_super_complex_args_pass,
         send_fallback_super_fallback_no_profile,
         send_fallback_super_not_optimized_method_type,
@@ -306,6 +307,7 @@ make_counters! {
         non_variadic_cfunc_optimized_send_count,
         variadic_cfunc_optimized_send_count,
         block_iseq_direct_optimized_send_count,
+        inline_block_optimized_send_count,
     }
 
     // Ivar fallback counters that are summed as dynamic_setivar_count
@@ -453,7 +455,6 @@ make_counters! {
     // Writes to the VM frame
     vm_write_jit_frame_count,
     vm_write_sp_count,
-    vm_write_locals_count,
     vm_write_stack_count,
     vm_write_to_parent_iseq_local_count,
     // TODO(max): Implement
@@ -469,16 +470,10 @@ make_counters! {
     load_field_count,
     store_field_count,
 
-    invokeblock_handler_monomorphic_iseq,
-    invokeblock_handler_monomorphic_ifunc,
-    invokeblock_handler_monomorphic_other,
-    invokeblock_handler_polymorphic,
-    invokeblock_handler_megamorphic,
-    invokeblock_handler_no_profiles,
-
     // HIR-level method inliner counters. Rejection counters are incremented once per
     // SendDirect the inliner considers.
     inline_method_count,
+    inline_block_count,
     empty_inline_frame_count,
     inline_reject_too_large,
     inline_reject_complex_params,
@@ -694,6 +689,7 @@ pub fn send_fallback_counter(reason: crate::hir::SendFallbackReason) -> Counter 
         SuperCallWithBlock                        => send_fallback_super_call_with_block,
         SuperFromBlock                            => send_fallback_super_from_block,
         SuperClassNotFound                        => send_fallback_super_class_not_found,
+        SuperFromRefinement                       => send_fallback_super_from_refinement,
         SuperComplexArgsPass                      => send_fallback_super_complex_args_pass,
         SuperNoProfiles                           => send_fallback_super_fallback_no_profile,
         SuperNotOptimizedMethodType(_)            => send_fallback_super_not_optimized_method_type,

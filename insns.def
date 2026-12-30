@@ -884,11 +884,13 @@ sendforward
 
     VALUE bh = vm_caller_setup_fwd_args(ec, GET_CFP(), cd, blockiseq, 0, &adjusted_cd, &adjusted_ci);
 
+    // A tailcall replaces this frame, so read the iseq before the call
+    const rb_iseq_t *caller_iseq = GET_ISEQ();
     val = vm_sendish(ec, GET_CFP(), &adjusted_cd.cd, bh, mexp_search_method);
     JIT_EXEC(ec, val);
 
     if (cd->cc != adjusted_cd.cd.cc && vm_cc_markable(adjusted_cd.cd.cc)) {
-        RB_OBJ_WRITE(GET_ISEQ(), &cd->cc, adjusted_cd.cd.cc);
+        RB_OBJ_WRITE(caller_iseq, &cd->cc, adjusted_cd.cd.cc);
     }
 
     if (UNDEF_P(val)) {
@@ -948,8 +950,17 @@ opt_new
         if (FIXNUM_P(capacity)) {
             capa = NUM2LEN(capacity);
         }
-
         val = rb_hash_alloc_capa(val, capa);
+        TOPN(argc) = val;
+        TOPN(argc + 1) = val;
+    }
+    else if (is_cfunc && cfunc_equal(cme, rb_str_s_new)) {
+        VALUE capacity = Qundef, encoding = Qundef;
+        if (!(vm_ci_flag(cd->ci) & VM_CALL_ARGS_SIMPLE)) {
+            capacity = vm_call_get_kwarg(reg_cfp, cd, idCapacity);
+            encoding = vm_call_get_kwarg(reg_cfp, cd, idEncoding);
+        }
+        val = rb_str_alloc_enc_capa(val, encoding, capacity);
         TOPN(argc) = val;
         TOPN(argc + 1) = val;
     }
@@ -1128,12 +1139,14 @@ invokesuper
     };
 
     VALUE bh = vm_caller_setup_arg_block(ec, GET_CFP(), adjusted_cd.ci, blockiseq, true);
+    // A tailcall replaces this frame, so read the iseq before the call
+    const rb_iseq_t *caller_iseq = GET_ISEQ();
     val = vm_sendish(ec, GET_CFP(), &adjusted_cd, bh, mexp_search_super);
     JIT_EXEC(ec, val);
 
     if (original_cc != adjusted_cd.cc && vm_cc_markable(adjusted_cd.cc)) {
         rbimpl_atomic_ptr_store((volatile void **)&cd->cc, (void *)adjusted_cd.cc, RBIMPL_ATOMIC_RELEASE);
-        RB_OBJ_WRITTEN(GET_ISEQ(), Qundef, adjusted_cd.cc);
+        RB_OBJ_WRITTEN(caller_iseq, Qundef, adjusted_cd.cc);
     }
 
     if (UNDEF_P(val)) {
@@ -1156,11 +1169,13 @@ invokesuperforward
 
     VALUE bh = vm_caller_setup_fwd_args(ec, GET_CFP(), cd, blockiseq, 1, &adjusted_cd, &adjusted_ci);
 
+    // A tailcall replaces this frame, so read the iseq before the call
+    const rb_iseq_t *caller_iseq = GET_ISEQ();
     val = vm_sendish(ec, GET_CFP(), &adjusted_cd.cd, bh, mexp_search_super);
     JIT_EXEC(ec, val);
 
     if (cd->cc != adjusted_cd.cd.cc && vm_cc_markable(adjusted_cd.cd.cc)) {
-        RB_OBJ_WRITE(GET_ISEQ(), &cd->cc, adjusted_cd.cd.cc);
+        RB_OBJ_WRITE(caller_iseq, &cd->cc, adjusted_cd.cd.cc);
     }
 
     if (UNDEF_P(val)) {
@@ -1359,11 +1374,11 @@ branchnil_without_ints
 /* run iseq only once */
 DEFINE_INSN
 once
-(ISEQ iseq, ISE ise)
+(ISEQ iseq, VALUE once_storage)
 ()
 (VALUE val)
 {
-    val = vm_once_dispatch(ec, iseq, ise);
+    val = vm_once_dispatch(ec, iseq, once_storage);
 }
 
 /* case dispatcher, jump by table if possible */

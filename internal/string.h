@@ -73,6 +73,8 @@ VALUE rb_str_quote_unprintable(VALUE);
 char *rb_str_fill_terminator(VALUE str, const int termlen);
 void rb_str_change_terminator_length(VALUE str, const int oldtermlen, const int termlen);
 VALUE rb_str_locktmp_ensure(VALUE str, VALUE (*func)(VALUE), VALUE arg);
+VALUE rb_str_try_locktmp(VALUE str);
+void rb_str_try_unlocktmp(VALUE str, VALUE lock);
 VALUE rb_str_chomp_string(VALUE str, VALUE chomp);
 VALUE rb_external_str_with_enc(VALUE str, rb_encoding *eenc);
 VALUE rb_str_cat_conv_enc_opts(VALUE newstr, rb_len_t ofs, const char *ptr, rb_len_t len,
@@ -100,6 +102,7 @@ VALUE rb_chilled_str_with_debug_created_info(VALUE, VALUE, int);
 VALUE rb_str_frozen_bare_string(VALUE);
 const char *rb_str_null_check(VALUE);
 VALUE rb_str_casecmp(VALUE str1, VALUE str2);
+VALUE rb_str_s_new(int argc, VALUE *argv, VALUE klass);
 
 /* error.c */
 void rb_warn_unchilled_literal(VALUE str);
@@ -124,6 +127,7 @@ void rb_gc_free_fstring(VALUE obj);
 bool rb_obj_is_fstring_table(VALUE obj);
 void Init_fstring_table();
 VALUE rb_obj_as_string_result(VALUE str, VALUE obj);
+VALUE rb_str_alloc_enc_capa(VALUE klass, VALUE encoding, VALUE capacity);
 VALUE rb_str_opt_plus(VALUE x, VALUE y);
 VALUE rb_str_new_owned(char *ptr, rb_len_t len, rb_len_t capa, int encindex);
 VALUE rb_str_concat_literals(size_t num, const VALUE *strary);

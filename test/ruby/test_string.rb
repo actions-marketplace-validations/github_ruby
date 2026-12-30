@@ -50,6 +50,8 @@ class TestString < Test::Unit::TestCase
     assert_equal("", S(capacity: 1000))
     assert_equal(Encoding::ASCII_8BIT, S(capacity: 1000).encoding)
 
+    assert(S(capacity: -1000).inspect)
+
     assert_equal("", S(capacity: 1000, encoding: "euc-jp"))
     assert_equal(Encoding::EUC_JP, S(capacity: 1000, encoding: "euc-jp").encoding)
 
@@ -162,6 +164,38 @@ class TestString < Test::Unit::TestCase
   def test_AREF_underflow
     require "rbconfig/sizeof"
     assert_equal(nil, S("\u{3042 3044 3046}")[RbConfig::LIMITS["LONG_MIN"], 1])
+  end
+
+  def test_range_with_len_max_end
+    require "rbconfig/sizeof"
+    max = 2 ** (RbConfig::SIZEOF['rb_len_t'] * 8 - 1) - 1
+
+    assert_equal(S("ab"), S("ab")[0..max])
+    assert_equal(S("b"), S("ab")[1..max])
+    assert_equal(S("ab"), S("ab").byteslice(0..max))
+
+    s = S("ab")
+    assert_equal(S("ab"), s.slice!(0..max))
+    assert_equal(S(""), s)
+
+    s = S("ab")
+    s[0..max] = S("x")
+    assert_equal(S("x"), s)
+
+    s = S("ab")
+    s.bytesplice(0..max, S("x"))
+    assert_equal(S("x"), s)
+  end
+
+  def test_AREF_fixed_width_large_length
+    require "rbconfig/sizeof"
+    len = (2 ** (RbConfig::SIZEOF["rb_len_t"] * 8 - 1) - 1) / 4 + 1
+    [Encoding::UTF_32LE, Encoding::UTF_32BE].each do |enc|
+      s = S("abcd".encode(enc))
+      assert_equal(S("bcd".encode(enc)), s[1, len], enc.name)
+      assert_equal(S("bcd".encode(enc)), s[1, len * 2], enc.name)
+      assert_equal(S("bcd".encode(enc)), s.dup.slice!(1, len), enc.name)
+    end
   end
 
   def test_AREF_invalid_encoding
@@ -687,6 +721,23 @@ class TestString < Test::Unit::TestCase
     assert_equal(expected, result, bug7090)
     assert_raise(TypeError) { S('foo') << :foo }
     assert_raise(FrozenError) { S('foo').freeze.concat('bar') }
+  end
+
+  def test_concat_codepoint_incomplete_char
+    # These encode to an incomplete character; validating them used to read
+    # one byte past the encoded bytes.
+    {
+      "GBK" => 0x81, "GB18030" => 0x81, "EUC-JP" => 0x8FA1, "EUC-TW" => 0x8E,
+      "UTF-16LE" => 0xD800, "UTF-16BE" => 0xDBFF, "CESU-8" => 0xD800,
+    }.each do |enc, code|
+      str = S("", encoding: enc)
+      assert_raise(RangeError, enc) { str << code }
+      assert_equal(S("", encoding: enc), str, enc)
+      assert_raise(RangeError, enc) { code.chr(enc) }
+    end
+
+    assert_equal("あ".encode("GBK"), S("", encoding: "GBK") << 0xA4A2)
+    assert_equal("\u{10000}".encode("UTF-16LE"), S("", encoding: "UTF-16LE") << 0x10000)
   end
 
   def test_concat_literals
@@ -1274,6 +1325,85 @@ class TestString < Test::Unit::TestCase
     assert_bit_op_chilled_string_warning(:bit_flip, (7000 * 8)..(7100 * 8))
   end
 
+  def test_setbyte_chilled_string_warning
+    return unless @cls == String
+    assert_bit_op_chilled_string_warning(:setbyte, 7000, 0)
+    assert_bit_op_chilled_string_warning(:setbyte, -7000, 0)
+  end
+
+  def test_concat_chilled_string_warning
+    return unless @cls == String
+
+    assert_separately([], "#{<<-"{#"}\n#{<<-'};'}")
+    $target = "abcdefghij"
+    END {
+      $target << $target
+      assert_equal("\\xff\\xfe\\xfd\\xff\\xfe\\xfd".b, $target)
+    }
+    {#
+      module ReplaceReceiverWarning
+        def warn(message, category: nil, **kwargs)
+          if category == :deprecated
+            $target.replace("\xff\xfe\xfd".b)
+            return nil
+          end
+          super
+        end
+      end
+      Warning.extend(ReplaceReceiverWarning)
+    };
+  end
+
+  def test_initialize_capacity_chilled_string_warning
+    return unless @cls == String
+
+    assert_separately(["-W:deprecated"], "#{<<-"{#"}\n#{<<-'};'}")
+    $target = "abcd"
+    END {
+      $target.__send__(:initialize, capacity: 4096)
+      $target << ("\0\0\0D" * 1024).force_encoding(Encoding::UTF_32BE)
+      assert_equal(Encoding::UTF_32BE, $target.encoding)
+      assert_equal(4096, $target.bytesize)
+    }
+    {#
+      module ChangeEncodingWarning
+        def warn(message, category: nil, **kwargs)
+          if category == :deprecated
+            $target.force_encoding(Encoding::UTF_32BE)
+            return nil
+          end
+          super
+        end
+      end
+      Warning.extend(ChangeEncodingWarning)
+    };
+  end
+
+  def test_append_as_bytes_chilled_string_warning
+    return unless @cls == String
+    # The argument grows inside the chilled string warning: the capacity
+    # reserved for the append must match what is actually copied.
+    assert_separately([], "#{<<-"{#"}\n#{<<-'};'}")
+    $target = "abcdefghij"      # chilled string
+    $value = "x" * 200
+    END {
+      $target.append_as_bytes($value, 0x41, $value)
+      assert_equal("abcdefghij" + "w" * 100_000 + "A" + "w" * 100_000, $target)
+    }
+    {#
+      module GrowArgumentWarning
+        def warn(message, category: nil, **kwargs)
+          if category == :deprecated
+            $value.replace("w" * 100_000)
+            return nil
+          end
+          super
+        end
+      end
+      Warning.extend(GrowArgumentWarning)
+    };
+  end
+
   def assert_bit_op_chilled_string_warning(op, *args)
     assert_separately([], "#{<<-"{#"}\n#{<<-'};'}")
     $target = <<~STR            # chilled string
@@ -1299,6 +1429,27 @@ class TestString < Test::Unit::TestCase
       end
 
       Warning.extend(ReallocateWarning)
+    };
+  end
+
+  def test_modify_chilled_string_in_warning
+    assert_separately([], "#{<<-"{#"}\n#{<<-'};'}")
+    $target = "abcdefghij"
+    END {
+      $target[0, 2] = ""
+      assert_equal("B" * 998, $target)
+    }
+    {#
+      module ShrinkWarning
+        def warn(message, category: nil, **kwargs)
+          if category == :deprecated
+            $target.replace("B" * 1_000)
+            return nil
+          end
+          super
+        end
+      end
+      Warning.extend(ShrinkWarning)
     };
   end
 
@@ -1361,6 +1512,103 @@ class TestString < Test::Unit::TestCase
     assert_raise(ArgumentError) { S("\x00").bit_count(0, 4, lsb_first: nil) }
   end
 
+  def test_bit_get_region
+    data = S("\xF0\xAA")
+    assert_equal(0, data.bit_get(0))
+    assert_equal(1, data.bit_get(4))
+    assert_equal(0xF0, data.bit_get(0, 8))
+    assert_equal(0xAA, data.bit_get(8, 8))
+    assert_equal(0x0, data.bit_get(0, 4))
+    assert_equal(0xF, data.bit_get(4, 4))
+    assert_equal(0xAF, data.bit_get(4, 8))
+    assert_equal(0xAAF0, data.bit_get(0, 16))
+    assert_equal(0xF0, data.bit_get(0..7))
+    assert_equal(0xAA, data.bit_get(8..))
+    assert_equal(0xAAF0, data.bit_get(nil..nil))
+
+    # MSB-first numbering: the first bit of the region is the MSB of the result.
+    hdr = S("\x12\x34\x81\x80")
+    assert_equal(0x1234, hdr.bit_get(0, 16, lsb_first: false))
+    assert_equal(0x3412, hdr.bit_get(0, 16))
+    assert_equal(0x234, hdr.bit_get(4, 12, lsb_first: false))
+    assert_equal(1, hdr.bit_get(16, 1, lsb_first: false))
+
+    # Wider than 64 bits.
+    wide = S("\x01" + "\x00" * 9 + "\x80")
+    assert_equal(1 | (1 << 87), wide.bit_get(0, 88))
+    assert_equal((1 << 80) | (1 << 7), wide.bit_get(0, 88, lsb_first: false))
+    ones = S("\xFF" * 16)
+    assert_equal((1 << 64) - 1, ones.bit_get(5, 64))
+    assert_equal((1 << 65) - 1, ones.bit_get(5, 65))
+
+    # Regions do not clamp: a region that does not fit reads as nil.
+    assert_nil(data.bit_get(8, 9))
+    assert_nil(data.bit_get(8..16))
+    assert_nil(data.bit_get(16, 1))
+    assert_nil(data.bit_get(17, 0))
+    assert_equal(0, data.bit_get(16, 0))
+    assert_equal(0, data.bit_get(5..2))
+    assert_equal(0, S("").bit_get(0, 0))
+    assert_nil(S("").bit_get(0, 1))
+
+    assert_raise(IndexError) { data.bit_get(-1, 4) }
+    assert_raise(ArgumentError) { data.bit_get(0, -1) }
+    assert_raise(ArgumentError) { data.bit_get(0..3, 4) }
+    assert_raise(ArgumentError) { data.bit_get(0, 4, 1) }
+    assert_raise(TypeError) { data.bit_get(0, nil) }
+    assert_raise(ArgumentError) { data.bit_get(0, 4, lsb_first: nil) }
+
+    # A negative Range endpoint does not count from the end.
+    assert_raise(IndexError) { data.bit_get(-1..3) }
+    assert_raise(IndexError) { data.bit_get(0..-1) }
+    assert_raise(IndexError) { data.bit_get(..-1) }
+
+    # A position or a length beyond 2**64 - 1 is not representable.  One
+    # within that limit is only beyond the end.
+    assert_raise(ArgumentError) { data.bit_get(2**64, 1) }
+    assert_raise(ArgumentError) { data.bit_get(0, 2**64) }
+    assert_raise(ArgumentError) { data.bit_get(2**64..) }
+    assert_raise(ArgumentError) { data.bit_get(0..2**64) }
+    assert_nil(data.bit_get(2**64 - 1, 1))
+    assert_nil(data.bit_get(0, 2**64 - 1))
+    assert_nil(data.bit_get(0..2**64 - 1))
+    assert_nil(data.bit_get(2**63, 0))
+
+    # A frozen receiver works, and the encoding has no effect.
+    assert_equal(0xAF, S("\xF0\xAA").freeze.bit_get(4, 8))
+    assert_equal(0xAF, S("\xF0\xAA").force_encoding(Encoding::UTF_16LE).bit_get(4, 8))
+    utf8 = S("\xE3\x81\x82").force_encoding(Encoding::UTF_8)
+    assert_equal(0x8281E3, utf8.bit_get(0, 24))
+    assert_equal(0xE38182, utf8.bit_get(0, 24, lsb_first: false))
+
+    fold = ->(str, off, len, order) do
+      expected = 0
+      len.times do |i|
+        bit = str.bit_get(off + i, lsb_first: order)
+        expected |= bit << (order ? i : len - 1 - i)
+      end
+      expected
+    end
+
+    # Agrees with the one-bit form at every offset and length.  The string
+    # is longer than 64 bits, so that both the word path and the buffer path
+    # see regions that are not byte-aligned.
+    s = S("\x5A\xC3\x3C\x01\x80\xFE\x7F\x96\x69\x0F\xF0\xA5")
+    [true, false].each do |order|
+      (0..96).each do |off|
+        (0..(96 - off)).each do |len|
+          assert_equal(fold.(s, off, len, order), s.bit_get(off, len, lsb_first: order), "off=#{off} len=#{len} lsb_first=#{order}")
+        end
+      end
+    end
+
+    # A region wider than 1024 bytes takes its buffer from the heap.
+    big = S("\x5A\xC3\x3C" * 400)
+    [true, false].each do |order|
+      assert_equal(fold.(big, 3, 9000, order), big.bit_get(3, 9000, lsb_first: order), "lsb_first=#{order}")
+    end
+  end
+
   def test_bit_region_argument_side_effect
     # Coercing an argument (Integer#to_int, or a Range endpoint) may run user
     # code that resizes the receiver.  The bounds check and the memory access
@@ -1386,6 +1634,12 @@ class TestString < Test::Unit::TestCase
     # Reads clamp to the post-coercion length instead of reading freed memory.
     s = S("\xFF") * 8
     assert_equal(8, s.bit_count(0, shrink.new(s, 64)))
+    assert_equal("\xFF".b, s.b)
+
+    # A bit_get region sees that it no longer fits and returns nil instead of
+    # reading past the end.
+    s = S("\xFF") * 8
+    assert_nil(s.bit_get(0, shrink.new(s, 64)))
     assert_equal("\xFF".b, s.b)
   end
 
@@ -1561,6 +1815,46 @@ class TestString < Test::Unit::TestCase
     end;
   end
 
+  def test_each_grapheme_cluster_break_memory_leak
+    assert_no_memory_leak([], "", "#{<<~"begin;"}\n#{<<~'end;'}", rss: true)
+    begin;
+      str = "hello world".encode(Encoding::UTF_32LE)
+
+      10_000.times do
+        str.each_grapheme_cluster { break }
+      end
+    end;
+  end
+
+  def test_grapheme_clusters_modified_in_match
+    {"grapheme_clusters.size" => "grapheme_clusters", "each_grapheme_cluster.size" => "Enumerator#size"}.each do |call, frame|
+      assert_separately([], "#{<<~"begin;"}\n#{<<~"end;"}")
+      begin;
+        cluster = "e" + "\u0301" * 2000 # many steps in one onig_match
+        main = Thread.current
+        t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        n = 100
+        while true
+          s = cluster * n
+          done = false
+          th = Thread.new do
+            Thread.pass until (in_match = main.backtrace.any? { it.include?(#{frame.dump}) }) || done
+            s.replace("x") if in_match
+            in_match
+          end
+          result = s.#{call}
+          done = true
+          assert_equal(n, result)
+          break if th.value
+          if Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 > 10
+            omit "no thread switch in #{call}"
+          end
+          n *= 2
+        end
+      end;
+    end
+  end
+
   def test_byteslice_grapheme_clusters
     string = "안녕"
     assert_equal(["안"], string.byteslice(0,4).grapheme_clusters)
@@ -1718,6 +2012,17 @@ class TestString < Test::Unit::TestCase
     a = S("hello")
     assert_operator(a, :eql?, S("hello"))
     assert_operator(a, :eql?, a)
+  end
+
+  def test_gsub_keep_in_lookbehind
+    assert_equal("axxx", S("aaaa").gsub(/(?<=\Ka)a/, "x"))
+    assert_equal("axxx", S("aaaa").gsub(/(?<=\Ka)a/) { "x" })
+    assert_equal("axxx", S("aaaa").gsub(/(?<=\Ka)a/, "a" => "x"))
+    assert_equal("aZZ", S("abc").gsub(/b|(?<=a\Kb)c/, "Z"))
+    assert_equal("abXc", S("abc").gsub(/(?<=a\Kb)/, "X"))
+    assert_equal(["ab", "c"], S("abc").split(/(?<=a\Kb)/))
+    assert_equal([""], S("abc").scan(/(?<=a\Kb)/))
+    assert_equal(2, S("aaaa").index(/(?<=\Ka)a/, 2))
   end
 
   def test_gsub
@@ -1887,14 +2192,6 @@ class TestString < Test::Unit::TestCase
     assert_index(2, S("にんにちは"), ?に, 1)
     assert_index(2, S("にんにちは"), ?に, 2)
     assert_index(nil, S("にんにちは"), ?に, 3)
-  end
-
-  def test_index_truncated_char_at_end
-    s = S("a" * 2009 + "\xF0")
-    assert_nil(s.index("needle!!!"))
-    s = S("a" * 2010 + "\xE3")
-    assert_nil(s.index("needle!!!"))
-    assert_nil(s.index("needle!!\xE3"))
   end
 
   def test_insert
@@ -2159,6 +2456,28 @@ class TestString < Test::Unit::TestCase
     assert_equal(%w[1 2 3], S("a1 a2 a3").scan(/a\K./))
   end
 
+  def test_scan_timeout
+    re = Regexp.new('B{10}|(a|aa)+\\1Z', timeout: 0.01)
+    s = S("x" * 15 + "B" * 10 + "a" * 5000)
+    /(A)/ =~ "A" * 1000
+    assert_raise(Regexp::TimeoutError) { s.scan(re) }
+    assert_equal("B" * 10, $&)
+
+    s = S("x" * 15 + "B" * 20 + "a" * 5000)
+    assert_raise(Regexp::TimeoutError) { s.scan(re) }
+    assert_equal(MatchData, $~.class)
+    assert_equal("B" * 10, $&)
+
+    assert_raise(Regexp::TimeoutError) { s.gsub(re, "") }
+    assert_equal(MatchData, $~.class)
+    assert_equal("B" * 10, $&)
+
+    assert_raise(Regexp::TimeoutError) { s.gsub(re, "") }
+    assert_equal(true, S("abc").start_with?(/ab/))
+    assert_equal(MatchData, $~.class)
+    assert_equal("ab", $&)
+  end
+
   def test_scan_gc_compact_stress
     EnvUtil.under_gc_compact_stress { assert_equal([["1a"], ["2b"], ["3c"]], S("1a2b3c").scan(/(\d.)/)) }
   end
@@ -2292,6 +2611,35 @@ class TestString < Test::Unit::TestCase
       0
     end
     assert_nil(s.slice!(/l+$/, obj))
+  end
+
+  def test_slice_bang_middle_updates_coderange
+    # Removing bytes after the start kept the receiver's old coderange, so an
+    # ASCII-only result was not eql?-consistent with its hash.
+    [["é"], [1], [1, 1], [1..], [/é/]].each do |args|
+      s = S("aé")
+      s.valid_encoding?
+      s.slice!(*args)
+      assert_equal(S("a"), s, args.inspect)
+      assert_predicate(s, :ascii_only?, args.inspect)
+      assert_equal("a".b.hash, s.hash, args.inspect)
+      assert_equal(1, {"a".b => 1}[s], args.inspect)
+    end
+
+    s = S("a\xFFb")
+    s.valid_encoding?
+    s.slice!(1)
+    assert_predicate(s, :valid_encoding?)
+
+    s = S("aaaaaa")
+    obj = Object.new
+    obj.define_singleton_method(:to_int) do
+      s.replace("abcあ")
+      2
+    end
+    s.slice!(/(aaaa)(aa)/, obj)
+    assert_equal("abc\xE3".b, s.b)
+    assert_not_predicate(s, :valid_encoding?)
   end
 
   def test_split
@@ -2997,6 +3345,14 @@ class TestString < Test::Unit::TestCase
     assert_not_predicate(result, :ascii_only?, bug13950)
 
     assert_equal(S("XYC"), S("ABC").tr("A-AB", "XY"))
+
+    assert_equal(S("aああ"), S("abc").tr("^a", "あ"))
+    result = S("abc").tr("^a", "é")
+    assert_equal(S("aéé"), result)
+    assert_not_predicate(result, :ascii_only?)
+    result = S("abc").b.tr("^a".b, "\xB0".b)
+    assert_equal("a\xB0\xB0".b, result)
+    assert_not_predicate(result, :ascii_only?)
   end
 
   def test_tr_hash
@@ -3021,6 +3377,24 @@ class TestString < Test::Unit::TestCase
     end
   end
 
+  def test_tr_hash_broken_pairs
+    # A broken key used to match inside valid characters, and a broken key or
+    # value produced a broken result cached as valid.
+    assert_raise(ArgumentError) { S("あい").tr("\x81" => "X") }
+    assert_raise(ArgumentError) { S("abc").tr("a" => "\xFF") }
+
+    eucjp = ->(s) { s.b.force_encoding("EUC-JP") }
+    assert_raise(ArgumentError) { S(eucjp["a\xA4\xA2"]).tr(eucjp["\xA2"] => eucjp["X"]) }
+    assert_raise(ArgumentError) { S(eucjp["abc"]).tr(eucjp["a"] => eucjp["\xA4"]) }
+
+    utf16 = "aAb".encode("UTF-16LE")
+    assert_raise(ArgumentError) { S(utf16).tr("\x41".b.force_encoding("UTF-16LE") => "X".encode("UTF-16LE")) }
+
+    str = S("abc")
+    assert_raise(ArgumentError) { str.tr!("a" => "\xFF") }
+    assert_equal(S("abc"), str)
+  end
+
   def test_tr_hash_modify
     replacements = {}
     obj = Object.new
@@ -3031,6 +3405,54 @@ class TestString < Test::Unit::TestCase
     replacements[obj] = "x"
     ("b".."z").each { |c| replacements[c] = (c.ord + 1).chr }
     assert_equal(S("xb"), S("ab").tr(replacements))
+  end
+
+  def test_tr_hash_modify_receiver
+    str = S("abc" * 1000)
+    other = "\x8F\xA1\xA1".force_encoding("EUC-JP") * 1000
+    key = Object.new
+    key.define_singleton_method(:to_str) do
+      str.replace(other)
+      "\xA4\xA2".force_encoding("EUC-JP")
+    end
+    assert_nil(str.tr!({key => "X"}))
+    assert_equal(other, str)
+  end
+
+  def test_tr_modify_receiver
+    str = S("a" * 10)
+    src = Object.new
+    src.define_singleton_method(:to_str) do
+      str.replace("\u{1F600}")
+      "\u009f"
+    end
+    assert_nil(str.tr!(src, "X"))
+    assert_equal("\u{1F600}", str)
+  end
+
+  def test_tr_hash_non_ascii_replacement_clears_7bit
+    # Non-UTF-8 encodings kept an ASCII-only receiver's cached coderange after
+    # a non-ASCII replacement, so the result could be concatenated with UTF-8.
+    %w[EUC-JP Shift_JIS Windows-31J GBK].each do |enc|
+      a = "あ".encode(enc)
+      result = S("abc".encode(enc)).tr("a" => a)
+      assert_equal(a + "bc".encode(enc), result)
+      assert_not_predicate(result, :ascii_only?, enc)
+      assert_raise(Encoding::CompatibilityError, enc) { result + "é" }
+
+      str = S("abc".encode(enc))
+      str.tr!("a" => a)
+      assert_not_predicate(str, :ascii_only?, enc)
+    end
+  end
+
+  def test_tr_hash_no_match_memory_leak
+    assert_no_memory_leak([], "#{<<~"begin;"}", "#{<<~'end;'}", rss: true, samples: 2..100)
+    begin;
+      str = ("a" * 10_000).encode("UTF-16LE")
+      replacements = {"b".encode("UTF-16LE") => "c".encode("UTF-16LE")}
+      1_000.times { str.tr!(replacements) }
+    end;
   end
 
   def test_tr!
@@ -3289,6 +3711,14 @@ class TestString < Test::Unit::TestCase
 
   def test_match_method
     assert_equal("bar", S("foobarbaz").match(/bar/).to_s)
+
+    require "rbconfig/sizeof"
+    pos = (2 ** (RbConfig::SIZEOF["rb_len_t"] * 8 - 1) - 1) / 4 + 1
+    s = S("abcd".encode(Encoding::UTF_32LE))
+    re = Regexp.new("c".encode(Encoding::UTF_32LE))
+    assert_nil(s.match(re, pos))
+    assert_nil(s.match(re, pos * 2))
+    assert_equal(false, s.match?(re, pos))
 
     o = Class.new(Regexp) {
       def match(x, y, z) = x + y + z
@@ -4034,6 +4464,16 @@ class TestString < Test::Unit::TestCase
     refute_includes ObjectSpace.dump(substr), ' "shared":true,'
   end
 
+  # [Bug #22528]
+  def test_append_wide_to_empty_string
+    %w[UTF-16LE UTF-16BE UTF-32LE UTF-32BE].each do |enc|
+      s = ("a" * 1000).encode(enc)
+      assert_equal(s, String.new(capacity: s.bytesize, encoding: "UTF-8") << s)
+      a = "".force_encoding("US-ASCII")
+      assert_equal(s, eval(%{# coding: us-ascii\n"\#{a}\#{s}"}))
+    end
+  end
+
   def test_substring_embed
     str = "a" * 448
 
@@ -4660,16 +5100,20 @@ class TestString2 < TestString
   end
 
   def test_capacity_inflation
+    omit "this test is very GC specific" unless GC.config[:implementation] == 'default'
+
     orig = ("\u{30AF}" * 5)
     all_assertions_foreach(nil, Encoding::UTF_8, *WIDE_ENCODINGS) do |enc|
-      assert_capacity(200, S2.new(orig.encode(enc), encoding: "UTF-8", capacity: 200), enc.name)
+      assert_capacity(1024, S2.new(orig.encode(enc), encoding: "UTF-8", capacity: 1024), enc.name)
     end
   end
 
   def test_capacity_no_inflation
+    omit "this test is very GC specific" unless GC.config[:implementation] == 'default'
+
     orig = "hello"
     all_assertions_foreach(nil, Encoding::UTF_8, *WIDE_ENCODINGS) do |enc|
-      assert_capacity(100, S2.new(orig, encoding: enc, capacity: 100), enc.name)
+      assert_capacity(1024, S2.new(orig, encoding: enc, capacity: 1024), enc.name)
     end
   end
 

@@ -269,6 +269,12 @@ rb_zjit_singleton_class_p(VALUE klass)
     return RCLASS_SINGLETON_P(klass);
 }
 
+bool
+rb_zjit_iclass_for_refinement_p(VALUE iclass)
+{
+    return RICLASS_FOR_REFINEMENT_P(iclass);
+}
+
 /* Sets all of the required shape flags for the object including the layout type,
  * the frozen status, and the slot size. Mimics `rb_newobj`.
  */
@@ -387,7 +393,7 @@ rb_zjit_callable_method_entry_is_undefined(const rb_callable_method_entry_t *cme
 }
 
 VALUE rb_vm_get_untagged_block_handler(rb_control_frame_t *reg_cfp);
-bool rb_vm_once_done_value(ISE is, VALUE *result);
+bool rb_vm_once_done_value(VALUE once_storage, VALUE *result);
 
 bool
 rb_zjit_array_aref_with_adjusted_index(VALUE ary, rb_len_t index, VALUE *out)

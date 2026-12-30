@@ -83,6 +83,7 @@ ruby_setup(void)
 #endif
     Init_BareVM();
     Init_default_shapes();
+    Init_default_const_path();
     rb_vm_encoded_insn_data_table_init();
     Init_enable_box();
     Init_vm_objects();
@@ -766,6 +767,12 @@ rb_exception_setup(int argc, VALUE *argv)
 
         // Prevent self-referential cause (e.g. `raise $!`):
         if (resolved_cause == exception) {
+            resolved_cause = Qnil;
+        }
+
+        // A non-local exit in flight keeps its throw data in errinfo, and
+        // throw data is not an exception:
+        if (THROW_DATA_P(resolved_cause)) {
             resolved_cause = Qnil;
         }
     }

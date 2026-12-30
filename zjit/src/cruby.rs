@@ -354,9 +354,8 @@ pub fn iseq_supports_jit_entry(iseq: IseqPtr) -> bool {
 
 /// Index of the local variable that has a rest parameter if any
 pub fn iseq_rest_param_idx(params: &IseqParameters) -> Option<i32> {
-    // TODO(alan): replace with `params.rest_start`
     if params.flags.has_rest() != 0 {
-        Some(params.opt_num + params.lead_num)
+        Some(params.rest_start())
     } else {
         None
     }
@@ -850,6 +849,16 @@ impl IseqAccess for IseqPtr {
 }
 
 impl IseqParameters {
+    /// `rb_iseq_param_rest_start(const struct rb_iseq_constant_body *body)`.
+    pub fn rest_start(&self) -> i32 {
+        self.lead_num + self.opt_num
+    }
+
+    /// `rb_iseq_param_post_start(const struct rb_iseq_constant_body *body)`.
+    pub fn post_start(&self) -> i32 {
+        self.rest_start() + self.flags.has_rest() as i32
+    }
+
     /// The `opt_table` is a mapping where `opt_table[number_of_optional_parameters_filled]`
     /// gives the YARV entry point of ISeq as an index of the iseq_encoded array.
     /// This method gives over the table that additionally works when `opt_num==0`,
@@ -996,6 +1005,16 @@ pub fn cstr_to_rust_string(c_char_ptr: *const c_char) -> Option<String> {
         Ok(rust_str) => Some(rust_str.to_string()),
         Err(_) => None
     }
+}
+
+pub fn const_path_ids(const_path: rb_const_path_t) -> impl Iterator<Item = ID> {
+    (0..)
+        .map(move |idx| unsafe { rb_jit_const_path_aref(const_path, idx) })
+        .take_while(|id| id.0 != 0)
+}
+
+pub fn const_path_absolute_p(const_path: rb_const_path_t) -> bool {
+    unsafe { rb_jit_const_path_absolute_p(const_path) }
 }
 
 pub fn iseq_name(iseq: IseqPtr) -> String {
@@ -1665,9 +1684,8 @@ pub fn class_has_leaf_allocator(class: VALUE) -> bool {
     if class == unsafe { rb_cString } { return true; }
     // rb_reg_s_alloc
     if class == unsafe { rb_cRegexp } { return true; }
-    // struct_alloc, used by every Struct subclass, is leaf: it reads the hidden __members__ ivar
-    // and allocates, without calling into Ruby. It does modify the class's __members__ ivar once
-    // to cache the members, but without a Ractor check.
+    // struct_alloc, used by every Struct subclass, is leaf: it reads the members kept in the
+    // inline field of the class and allocates, without calling into Ruby or writing anything.
     if unsafe { rb_zjit_class_has_struct_allocator(class) } { return true; }
     // rb_class_allocate_instance
     unsafe { rb_zjit_class_has_default_allocator(class) }

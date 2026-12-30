@@ -243,6 +243,8 @@ pub const ZJIT_STACK_MAP_OP_SKIP: u32 = 2;
 pub const ZJIT_STACK_MAP_OP_BASE_PTR: u32 = 3;
 pub const ZJIT_STACK_MAP_OP_IMM: u32 = 4;
 pub const ZJIT_STACK_MAP_OP_NIL: u32 = 5;
+pub const ZJIT_STACK_MAP_OP_SKIP_VM_ENV_DATA: u32 = 6;
+pub const ZJIT_STACK_MAP_OP_PREV_FRAME: u32 = 7;
 pub const ZJIT_JIT_RETURN_C_FRAME: u32 = 1;
 pub const RB_GC_ZJIT_FASTPATH_DATA_WORDS: u32 = 19;
 pub type rb_len_t = ::std::os::raw::c_long;
@@ -473,6 +475,7 @@ pub const imemo_constcache: imemo_type = 12;
 pub const imemo_fields: imemo_type = 13;
 pub const imemo_subclasses: imemo_type = 14;
 pub const imemo_cdhash: imemo_type = 15;
+pub const imemo_once_storage: imemo_type = 16;
 pub type imemo_type = u32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -578,6 +581,7 @@ pub struct rb_code_location_struct {
     pub end_pos: rb_code_position_t,
 }
 pub type rb_code_location_t = rb_code_location_struct;
+pub type rb_const_path_t = usize;
 pub type rb_num_t = ::std::os::raw::c_ulong;
 pub type rb_snum_t = ::std::os::raw::c_long;
 pub const RUBY_TAG_NONE: ruby_tag_type = 0;
@@ -605,7 +609,7 @@ pub struct iseq_inline_constant_cache_entry {
 #[derive(Debug, Copy, Clone)]
 pub struct iseq_inline_constant_cache {
     pub entry: *mut iseq_inline_constant_cache_entry,
-    pub segments: *const ID,
+    pub const_path: rb_const_path_t,
 }
 #[repr(C)]
 pub struct iseq_inline_iv_cache_entry {
@@ -664,7 +668,9 @@ pub struct rb_iseq_variable {
     pub coverage: VALUE,
     pub pc2branchindex: VALUE,
     pub original_iseq: *mut VALUE,
+    pub mandatory_only_iseq: *const rb_iseq_struct,
 }
+pub type rb_iseq_events_t = u16;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct rb_iseq_constant_body_rb_iseq_parameters {
@@ -672,8 +678,6 @@ pub struct rb_iseq_constant_body_rb_iseq_parameters {
     pub size: ::std::os::raw::c_uint,
     pub lead_num: ::std::os::raw::c_int,
     pub opt_num: ::std::os::raw::c_int,
-    pub rest_start: ::std::os::raw::c_int,
-    pub post_start: ::std::os::raw::c_int,
     pub post_num: ::std::os::raw::c_int,
     pub block_start: ::std::os::raw::c_int,
     pub opt_table: *const VALUE,
@@ -1277,21 +1281,6 @@ pub struct rb_iseq_constant_body_rb_iseq_parameters_rb_iseq_param_keyword {
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct rb_iseq_constant_body_iseq_insn_info {
-    pub body: *const iseq_insn_info_entry,
-    pub positions_or_succ_index_table: rb_iseq_constant_body_iseq_insn_info__bindgen_ty_1,
-    pub size: ::std::os::raw::c_uint,
-    pub node_ids: *const u8,
-    pub node_ids_size: ::std::os::raw::c_uint,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union rb_iseq_constant_body_iseq_insn_info__bindgen_ty_1 {
-    pub positions: *mut ::std::os::raw::c_uint,
-    pub succ_index_table: *mut succ_index_table,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
 pub union rb_iseq_constant_body__bindgen_ty_1 {
     pub list: *mut u8,
     pub single: [u8; 8usize],
@@ -1324,7 +1313,7 @@ pub struct rb_iseq_struct__bindgen_ty_1__bindgen_ty_1 {
 #[derive(Debug, Copy, Clone)]
 pub struct rb_iseq_struct__bindgen_ty_1__bindgen_ty_2 {
     pub local_hooks_cnt: ::std::os::raw::c_uint,
-    pub global_trace_events: rb_event_flag_t,
+    pub global_trace_events: rb_iseq_events_t,
 }
 #[repr(C)]
 pub struct rb_captured_block {
@@ -1660,7 +1649,6 @@ pub type vm_special_object_type = u32;
 pub type IC = *mut iseq_inline_constant_cache;
 pub type IVC = *mut iseq_inline_iv_cache_entry;
 pub type ICVARC = *mut iseq_inline_cvar_cache_entry;
-pub type ISE = *mut iseq_inline_storage_entry;
 pub const VM_FRAME_MAGIC_METHOD: vm_frame_env_flags = 286326785;
 pub const VM_FRAME_MAGIC_BLOCK: vm_frame_env_flags = 572653569;
 pub const VM_FRAME_MAGIC_CLASS: vm_frame_env_flags = 858980353;
@@ -1726,7 +1714,8 @@ pub const VM_CALL_OPT_SEND_bit: vm_call_flag_bits = 10;
 pub const VM_CALL_KW_SPLAT_MUT_bit: vm_call_flag_bits = 11;
 pub const VM_CALL_ARGS_SPLAT_MUT_bit: vm_call_flag_bits = 12;
 pub const VM_CALL_FORWARDING_bit: vm_call_flag_bits = 13;
-pub const VM_CALL__END: vm_call_flag_bits = 14;
+pub const VM_CALL_IGNORE_REFINEMENTS_bit: vm_call_flag_bits = 14;
+pub const VM_CALL__END: vm_call_flag_bits = 15;
 pub type vm_call_flag_bits = u32;
 #[repr(C)]
 pub struct rb_callinfo_kwarg {
@@ -2053,12 +2042,6 @@ pub struct iseq_compile_data__bindgen_ty_3 {
     pub storage_head: *mut iseq_compile_data_storage,
     pub storage_current: *mut iseq_compile_data_storage,
 }
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct iseq_insn_info_entry {
-    pub line_no: ::std::os::raw::c_int,
-    pub events: rb_event_flag_t,
-}
 pub const CATCH_TYPE_RESCUE: rb_catch_type = 3;
 pub const CATCH_TYPE_ENSURE: rb_catch_type = 5;
 pub const CATCH_TYPE_RETRY: rb_catch_type = 7;
@@ -2119,7 +2102,7 @@ pub type rb_iseq_callback = ::std::option::Option<
     unsafe extern "C" fn(arg1: *const rb_iseq_t, arg2: *mut ::std::os::raw::c_void),
 >;
 pub const ISEQ_BODY_OFFSET_PARAM: zjit_struct_offsets = 16;
-pub const ISEQ_BODY_OFFSET_OUTER_VARIABLES: zjit_struct_offsets = 256;
+pub const ISEQ_BODY_OFFSET_OUTER_VARIABLES: zjit_struct_offsets = 200;
 pub const RUBY_OFFSET_THREAD_RACTOR: zjit_struct_offsets = 24;
 pub type zjit_struct_offsets = u32;
 #[repr(C)]
@@ -2194,11 +2177,6 @@ pub struct rb_gc_zjit_mmtk_new_obj_fastpath {
     pub value_size_shift: usize,
     pub flags: VALUE,
     pub klass: VALUE,
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct succ_index_table {
-    pub _address: u8,
 }
 unsafe extern "C" {
     pub fn ruby_xfree(ptr: *mut ::std::os::raw::c_void);
@@ -2481,6 +2459,7 @@ unsafe extern "C" {
     );
     pub fn rb_zjit_print_exception();
     pub fn rb_zjit_singleton_class_p(klass: VALUE) -> bool;
+    pub fn rb_zjit_iclass_for_refinement_p(iclass: VALUE) -> bool;
     pub fn rb_zjit_defined_ivar(obj: VALUE, id: ID, pushval: VALUE) -> VALUE;
     pub fn rb_zjit_method_tracing_currently_enabled() -> bool;
     pub fn rb_zjit_iseq_tracing_currently_enabled() -> bool;
@@ -2506,7 +2485,7 @@ unsafe extern "C" {
         cme: *const rb_callable_method_entry_t,
     ) -> bool;
     pub fn rb_vm_get_untagged_block_handler(reg_cfp: *mut rb_control_frame_t) -> VALUE;
-    pub fn rb_vm_once_done_value(is: ISE, result: *mut VALUE) -> bool;
+    pub fn rb_vm_once_done_value(once_storage: VALUE, result: *mut VALUE) -> bool;
     pub fn rb_zjit_array_aref_with_adjusted_index(
         ary: VALUE,
         index: rb_len_t,
@@ -2614,6 +2593,8 @@ unsafe extern "C" {
     pub fn rb_jit_shape_complex_p(shape_id: shape_id_t) -> bool;
     pub fn rb_jit_multi_ractor_p() -> bool;
     pub fn rb_jit_constcache_shareable(ice: *const iseq_inline_constant_cache_entry) -> bool;
+    pub fn rb_jit_const_path_aref(const_path: rb_const_path_t, index: usize) -> ID;
+    pub fn rb_jit_const_path_absolute_p(const_path: rb_const_path_t) -> bool;
     pub fn rb_jit_vm_lock_then_barrier(
         recursive_lock_level: *mut ::std::os::raw::c_uint,
         file: *const ::std::os::raw::c_char,
@@ -2637,7 +2618,6 @@ unsafe extern "C" {
     );
     pub fn rb_jit_fix_div_fix(recv: VALUE, obj: VALUE) -> VALUE;
     pub fn rb_yarv_str_eql_internal(str1: VALUE, str2: VALUE) -> VALUE;
-    pub fn rb_jit_str_simple_append(str1: VALUE, str2: VALUE) -> VALUE;
     pub fn rb_jit_str_concat_codepoint(str_: VALUE, codepoint: VALUE);
     pub fn rb_jit_io_buffer_readable_ptr(
         self_: VALUE,
@@ -2645,4 +2625,5 @@ unsafe extern "C" {
         length: usize,
     ) -> *const ::std::os::raw::c_void;
     pub fn rb_jit_shape_capacity(shape_id: shape_id_t) -> attr_index_t;
+    pub fn rb_jit_frozen_obj_ivar_layout_stable_p(obj: VALUE) -> bool;
 }

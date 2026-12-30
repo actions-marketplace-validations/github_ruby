@@ -128,21 +128,9 @@ If `rb_vm_check_ints()` is called between the `RUBY_ASSERT_CRITICAL_SECTION_ENTE
 #include "ruby/st.h"
 #include "ruby_atomic.h"
 #include "vm_opts.h"
+#include "const_path.h"
 
 #include "ruby/thread_native.h"
-/*
- * implementation selector of get_insn_info algorithm
- *   0: linear search
- *   1: binary search
- *   2: succinct bitvector
- */
-#ifndef VM_INSN_INFO_TABLE_IMPL
-# define VM_INSN_INFO_TABLE_IMPL 2
-#endif
-
-#ifndef USE_ISEQ_NODE_ID
-#define USE_ISEQ_NODE_ID 1
-#endif
 
 #if defined(NSIG_MAX)           /* POSIX issue 8 */
 # undef NSIG
@@ -274,19 +262,7 @@ STATIC_ASSERT(sizeof_iseq_inline_constant_cache_entry,
 
 struct iseq_inline_constant_cache {
     struct iseq_inline_constant_cache_entry *entry;
-
-    /**
-     * A null-terminated list of ids, used to represent a constant's path
-     * idNULL is used to represent the :: prefix, and 0 is used to donate the end
-     * of the list.
-     *
-     * For example
-     *   FOO        {rb_intern("FOO"), 0}
-     *   FOO::BAR   {rb_intern("FOO"), rb_intern("BAR"), 0}
-     *   ::FOO      {idNULL, rb_intern("FOO"), 0}
-     *   ::FOO::BAR {idNULL, rb_intern("FOO"), rb_intern("BAR"), 0}
-     */
-    const ID *segments;
+    rb_const_path_t const_path;
 };
 
 struct iseq_inline_iv_cache_entry {
@@ -299,10 +275,6 @@ struct iseq_inline_cvar_cache_entry {
 };
 
 union iseq_inline_storage_entry {
-    struct {
-        struct rb_thread_struct *running_thread;
-        VALUE value;
-    } once;
     struct iseq_inline_constant_cache ic_cache;
     struct iseq_inline_iv_cache_entry iv_cache;
 };
@@ -382,10 +354,10 @@ pathobj_realpath(VALUE pathobj, bool no_realpath)
 /* Forward declarations */
 typedef uintptr_t iseq_bits_t;
 
-#define ISEQ_IS_SIZE(body) (body->ic_size + body->ivc_size + body->ise_size + body->icvarc_size)
+#define ISEQ_IS_SIZE(body) (body->ic_size + body->ivc_size + body->icvarc_size)
 
-/* [ TS_IVC | TS_ICVARC | TS_ISE | TS_IC ] */
-#define ISEQ_IS_IC_ENTRY(body, idx) (body->is_entries[(idx) + body->ise_size + body->icvarc_size + body->ivc_size].ic_cache);
+/* [ TS_IVC | TS_ICVARC | TS_IC ] */
+#define ISEQ_IS_IC_ENTRY(body, idx) (body->is_entries[(idx) + body->icvarc_size + body->ivc_size].ic_cache);
 
 /* instruction sequence type */
 enum rb_iseq_type {
@@ -435,12 +407,28 @@ struct rb_iseq_variable {
     VALUE coverage;
     VALUE pc2branchindex;
     VALUE *original_iseq;
+    const struct rb_iseq_struct *mandatory_only_iseq;
+};
+
+typedef uint16_t rb_iseq_events_t;
+
+struct iseq_insn_info_entry {
+    int line_no;
+    rb_iseq_events_t events;
+};
+
+struct iseq_insn_info {
+    unsigned int size;
+    unsigned int node_ids_size;
+    struct iseq_insn_info_entry entries[FLEX_ARY_LEN];
+// Followed by:
+//  uint8_t node_ids[node_ids_size];
+//  struct succ_index_table index;
 };
 
 struct rb_iseq_constant_body {
-    enum rb_iseq_type type;
-
     unsigned int iseq_size;
+    unsigned int stack_max; /* for stack overflow check */
     VALUE *iseq_encoded; /* encoded iseq (insn addr and operands) */
 
     /**
@@ -457,13 +445,13 @@ struct rb_iseq_constant_body {
      *
      *  lead_num     = M
      *  opt_num      = N
-     *  rest_start   = M+N
-     *  post_start   = M+N+(*1)
+     *  rest_start   = M+N                          // rb_iseq_param_rest_start()
+     *  post_start   = M+N+(*1)                     // rb_iseq_param_post_start()
      *  post_num     = O
      *  keyword_num  = K
-     *  block_start  = M+N+(*1)+O+K
-     *  keyword_bits = M+N+(*1)+O+K+(&1)
-     *  size         = M+N+O+(*1)+K+(&1)+(**1) // parameter size.
+     *  keyword_bits = M+N+(*1)+O+K
+     *  block_start  = M+N+(*1)+O+K+(K?1)+(**1)
+     *  size         = M+N+O+(*1)+K+(K?1)+(**1)+(&1) // parameter size.
      */
 
     struct rb_iseq_parameters {
@@ -490,8 +478,6 @@ struct rb_iseq_constant_body {
 
         int lead_num;
         int opt_num;
-        int rest_start;
-        int post_start;
         int post_num;
         int block_start;
 
@@ -523,20 +509,7 @@ struct rb_iseq_constant_body {
     rb_iseq_location_t location;
 
     /* insn info, must be freed */
-    struct iseq_insn_info {
-        const struct iseq_insn_info_entry *body;
-        union {
-            unsigned int *positions;
-#if VM_INSN_INFO_TABLE_IMPL == 2
-            struct succ_index_table *succ_index_table;
-#endif
-        } positions_or_succ_index_table;
-        unsigned int size;
-#ifdef USE_ISEQ_NODE_ID
-        const uint8_t *node_ids;
-        unsigned int node_ids_size;
-#endif
-    } insns_info;
+    const struct iseq_insn_info *insns_info;
 
     const ID *local_table;		/* must free */
 
@@ -552,26 +525,22 @@ struct rb_iseq_constant_body {
     const struct rb_iseq_struct *parent_iseq;
     struct rb_iseq_struct *local_iseq; /* local_iseq->flip_cnt can be modified */
 
-    union iseq_inline_storage_entry *is_entries; /* [ TS_IVC | TS_ICVARC | TS_ISE | TS_IC ] */
+    union iseq_inline_storage_entry *is_entries; /* [ TS_IVC | TS_ICVARC | TS_IC ] */
     struct rb_call_data *call_data; //struct rb_call_data calls[ci_size];
 
     struct rb_iseq_variable *variable;
 
     unsigned int local_table_size;
     unsigned int ic_size;     // Number of IC caches
-    unsigned int ise_size;    // Number of ISE caches
     unsigned int ivc_size;    // Number of IVC caches
     unsigned int icvarc_size; // Number of ICVARC caches
     unsigned int ci_size;
-    unsigned int stack_max; /* for stack overflow check */
 
-    unsigned int builtin_attrs; // Union of rb_builtin_attr
+    BITFIELD(enum rb_iseq_type, type, 8);
+    unsigned char builtin_attrs; // Union of rb_builtin_attr
 
-    bool prism; // ISEQ was generated from prism compiler
-    bool no_realpath; // location.pathobj names no real file (ex: during eval)
-
-    // Set once an EP escape of this iseq has been reported to the enabled JIT.
-    rb_atomic_t jit_ep_escape_recorded;
+    bool prism : 1; // ISEQ was generated from prism compiler
+    bool no_realpath : 1; // location.pathobj names no real file (ex: during eval)
 
     union {
         iseq_bits_t * list; /* Find references for GC */
@@ -579,8 +548,6 @@ struct rb_iseq_constant_body {
     } mark_bits;
 
     struct rb_id_table *outer_variables;
-
-    const rb_iseq_t *mandatory_only_iseq;
 
 #if USE_YJIT || USE_ZJIT
     // Number of calls on jit_exec()
@@ -592,6 +559,8 @@ struct rb_iseq_constant_body {
     // Function pointer for JIT code on jit_exec_exception()
     rb_jit_func_t jit_exception;
     void *jit_payload;
+    // Set once an EP escape of this iseq has been reported to the enabled JIT.
+    rb_atomic_t jit_ep_escape_recorded;
 #endif
 
 #if USE_YJIT
@@ -604,6 +573,25 @@ struct rb_iseq_constant_body {
     // 0 never denotes a real hash.
     uint64_t source_hash;
 };
+
+#if defined(__linux__) || defined(__APPLE__)
+// It's best if `rb_iseq_constant_body` remains 256B or smaller, because
+// Ruby is very commonly used with jemalloc, and past 256B it uses 64B of spacing,
+// so going just 1B over 256 would increase memory usage by 64B per iseq.
+STATIC_ASSERT(sizeof_iseq_constant_body, sizeof(struct rb_iseq_constant_body) <= 256);
+#endif
+
+static inline int
+rb_iseq_param_rest_start(const struct rb_iseq_constant_body *body)
+{
+    return body->param.lead_num + body->param.opt_num;
+}
+
+static inline int
+rb_iseq_param_post_start(const struct rb_iseq_constant_body *body)
+{
+    return rb_iseq_param_rest_start(body) + body->param.flags.has_rest;
+}
 
 /* T_IMEMO/iseq */
 /* typedef rb_iseq_t is in method.h */
@@ -622,7 +610,7 @@ struct rb_iseq_struct {
 
         struct {
             unsigned int local_hooks_cnt;
-            rb_event_flag_t global_trace_events;
+            rb_iseq_events_t global_trace_events;
         } exec;
     } aux;
 };
@@ -1461,7 +1449,6 @@ enum vm_svar_index {
 typedef struct iseq_inline_constant_cache *IC;
 typedef struct iseq_inline_iv_cache_entry *IVC;
 typedef struct iseq_inline_cvar_cache_entry *ICVARC;
-typedef union iseq_inline_storage_entry *ISE;
 typedef const struct rb_callinfo *CALL_INFO;
 typedef const struct rb_callcache *CALL_CACHE;
 typedef struct rb_call_data *CALL_DATA;
@@ -2496,9 +2483,9 @@ RUBY_SYMBOL_EXPORT_BEGIN
 
 int rb_thread_check_trap_pending(void);
 
-/* #define RUBY_EVENT_RESERVED_FOR_INTERNAL_USE 0x030000 */ /* from vm_core.h */
-#define RUBY_EVENT_COVERAGE_LINE                0x010000
-#define RUBY_EVENT_COVERAGE_BRANCH              0x020000
+/* #define RUBY_EVENT_RESERVED_FOR_INTERNAL_USE ((1U << 10) | (1U << 11)) */ /* from event.h */
+#define RUBY_EVENT_COVERAGE_LINE                (1U << 10)
+#define RUBY_EVENT_COVERAGE_BRANCH              (1U << 11)
 
 void rb_postponed_job_flush(void);
 void rb_postponed_job_trigger_for_ractor(unsigned int h, VALUE running_ractor);

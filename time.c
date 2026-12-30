@@ -2578,17 +2578,21 @@ time_init_vtm(VALUE time, struct vtm vtm, VALUE zone)
 
     if (!NIL_P(zone)) {
         time_set_timew(time, tobj, timegmw(&vtm));
-        vtm_day_wraparound(&vtm);
-        time_set_vtm(time, tobj, vtm);
+        struct vtm tvtm = vtm;
+        vtm_day_wraparound(&tvtm);
+        time_set_vtm(time, tobj, tvtm);
         tobj->vtm.tm_got = 1;
         TZMODE_SET_LOCALTIME(tobj);
         if (zone_timelocal(zone, time)) {
             return time;
         }
-        else if (NIL_P(vtm.utc_offset = utc_offset_arg(zone))) {
+        else if (NIL_P(utc = utc_offset_arg(zone))) {
             if (NIL_P(zone = find_timezone(time, zone)) || !zone_timelocal(zone, time))
                 invalid_utc_offset(arg);
+            return time;
         }
+        vtm.utc_offset = utc == UTC_ZONE ? INT2FIX(0) : utc;
+        validate_utc_offset(vtm.utc_offset);
     }
 
     if (utc == UTC_ZONE) {
@@ -2922,6 +2926,9 @@ time_timespec(VALUE num, int interval)
     else if (RB_FLOAT_TYPE_P(num)) {
         double x = RFLOAT_VALUE(num);
         arg_range_check(x);
+        if (isnan(x)) {
+            rb_raise(rb_eRangeError, "%f out of Time range", x);
+        }
         {
             double f, d;
 
@@ -2937,10 +2944,10 @@ time_timespec(VALUE num, int interval)
                 t.tv_nsec = 1000000000 - t.tv_nsec;
                 f -= 1;
             }
-            t.tv_sec = (time_t)f;
-            if (f != t.tv_sec) {
+            if (!(f >= (double)TIMET_MIN && f < (double)TIMET_MAX + 1.0)) {
                 rb_raise(rb_eRangeError, "%f out of Time range", x);
             }
+            t.tv_sec = (time_t)f;
         }
     }
     else if (RB_BIGNUM_TYPE_P(num)) {

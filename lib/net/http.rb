@@ -1389,6 +1389,11 @@ module Net   #:nodoc:
     # Timeout::Error.
     # The initial value is 1.
     #
+    # A request whose body comes from an IO, set through
+    # Net::HTTPGenericRequest#body_stream= or as a value given to
+    # Net::HTTPHeader#set_form, is not retried: the first attempt may have read
+    # from the IO, so a retry would send only what is left.
+    #
     # Argument +retries+ must be a non-negative numeric value:
     #
     #   http = Net::HTTP.new(hostname)
@@ -2515,11 +2520,14 @@ module Net   #:nodoc:
 
     def transport_request(req)
       count = 0
+      finished = false
       begin
+        body_sent = false
         begin_transport req
         res = catch(:response) {
           begin
             req.exec @socket, @curr_http_version, edit_path(req.path)
+            body_sent = true
           rescue Errno::EPIPE
             # Failure when writing full request, but we can probably
             # still read the received response.
@@ -2555,23 +2563,25 @@ module Net   #:nodoc:
              # avoid a dependency on OpenSSL
              defined?(OpenSSL::SSL) ? OpenSSL::SSL::SSLError : IOError,
              Timeout::Error => exception
-        if count < max_retries && IDEMPOTENT_METHODS_.include?(req.method)
+        if count < max_retries && IDEMPOTENT_METHODS_.include?(req.method) && req.body_replayable?
           count += 1
           @socket.close if @socket
           debug "Conn close because of error #{exception}, and retry"
           retry
         end
         debug "Conn close because of error #{exception}"
-        @socket.close if @socket
         raise
       end
 
+      @socket.close unless body_sent
       end_transport req, res
+      finished = true
       res
     rescue => exception
       debug "Conn close because of error #{exception}"
-      @socket.close if @socket
       raise exception
+    ensure
+      @socket.close if !finished && @socket && !@socket.closed?
     end
 
     def begin_transport(req)

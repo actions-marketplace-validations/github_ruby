@@ -17,6 +17,7 @@
 #endif
 
 #include "constant.h"
+#include "const_path.h"
 #include "debug_counter.h"
 #include "internal.h"
 #include "internal/class.h"
@@ -24,6 +25,7 @@
 #include "internal/hash.h"
 #include "internal/numeric.h"
 #include "internal/proc.h"
+#include "internal/ractor.h"
 #include "internal/random.h"
 #include "internal/variable.h"
 #include "internal/set.h"
@@ -1126,13 +1128,24 @@ vm_get_ev_const(rb_execution_context_t *ec, VALUE orig_klass, ID id, bool allow_
                 rb_const_entry_t entry, *ce = &entry;
               search_continue:
                 if (rb_const_lookup_copy(klass, id, ce)) {
-                    rb_const_warn_if_deprecated(ce, klass, id);
                     val = ce->value;
+                    // before the warning, which may run Ruby: only this stack holds val until the owner has it
+                    if (!is_defined && !UNDEF_P(val) && UNLIKELY(!rb_class_owned_p(klass)) &&
+                        !rb_class_field_shareable_p(klass, val)) {
+                        rb_const_warn_if_deprecated(ce, klass, id);
+                        rb_const_unshareable_error(klass, id);
+                    }
+                    rb_const_warn_if_deprecated(ce, klass, id);
                     if (UNDEF_P(val)) {
                         if (am == klass) break;
                         am = klass;
                         if (is_defined) return 1;
-                        if (rb_autoloading_value(klass, id, &av, NULL)) return av;
+                        if (rb_autoloading_value(klass, id, &av, NULL)) {
+                            if (UNLIKELY(!rb_class_owned_p(klass)) && !rb_class_field_shareable_p(klass, av)) {
+                                rb_const_unshareable_error(klass, id);
+                            }
+                            return av;
+                        }
                         rb_autoload_load(klass, id);
                         goto search_continue;
                     }
@@ -1141,12 +1154,6 @@ vm_get_ev_const(rb_execution_context_t *ec, VALUE orig_klass, ID id, bool allow_
                             return 1;
                         }
                         else {
-                            if (UNLIKELY(!rb_class_owned_p(klass))) {
-                                if (!rb_ractor_shareable_p(val)) {
-                                    rb_raise(rb_eRactorIsolationError,
-                                             "can not access non-shareable objects in constant %"PRIsVALUE"::%"PRIsVALUE" of a class/module created by another Ractor.", rb_class_path(klass), rb_id2str(id));
-                                }
-                            }
                             return val;
                         }
                     }
@@ -1187,20 +1194,21 @@ rb_vm_get_ev_const(rb_execution_context_t *ec, VALUE orig_klass, ID id, VALUE al
 }
 
 static inline VALUE
-vm_get_ev_const_chain(rb_execution_context_t *ec, const ID *segments)
+vm_get_ev_const_chain(rb_execution_context_t *ec, const rb_const_path_t const_path)
 {
     VALUE val = Qnil;
-    int idx = 0;
     int allow_nil = TRUE;
-    if (segments[0] == idNULL) {
+
+    if (const_path_absolute_p(const_path)) {
         val = rb_cObject;
-        idx++;
         allow_nil = FALSE;
     }
-    while (segments[idx]) {
-        ID id = segments[idx++];
-        val = vm_get_ev_const(ec, val, id, allow_nil, 0);
+    size_t i = 0;
+    ID segment;
+    while ((segment = const_path_aref(const_path, i))) {
+        val = vm_get_ev_const(ec, val, segment, allow_nil, 0);
         allow_nil = FALSE;
+        i++;
     }
     return val;
 }
@@ -1445,7 +1453,7 @@ vm_setivar_class(VALUE obj, VALUE val, rb_setivar_cache cache)
     RB_OBJ_WRITE(fields_obj, &rb_imemo_fields_ptr(fields_obj)[cache.index], val);
 
     if (shape_id != dest_shape_id) {
-        RBASIC_SET_SHAPE_ID(obj, dest_shape_id);
+        RBASIC_SET_SHAPE_ID_ATOMIC(obj, dest_shape_id);
         RBASIC_SET_SHAPE_ID(fields_obj, dest_shape_id);
     }
 
@@ -1538,7 +1546,7 @@ update_classvariable_cache(const rb_iseq_t *iseq, VALUE klass, ID id, const rb_c
 
     VALUE ent_data;
     if (!rb_marked_id_table_lookup(rb_cvc_tbl, id, &ent_data)) {
-        rb_bug("should have cvar cache entry");
+        rb_bug("should have cvar cache entry (%s)", rb_id2name(id));
     }
 
     struct rb_cvar_class_tbl_entry *ent = (void *)ent_data;
@@ -1940,18 +1948,23 @@ vm_expandarray(struct rb_control_frame_struct *cfp, VALUE ary, rb_num_t num, int
         }
 
         if (is_splat) {
-            *cfp->sp++ = rb_ary_new4(len - j, ptr);
+            /* Not `*cfp->sp++ = ...`: the compiler may bump sp before the
+             * call, and a GC run by the allocation would then mark the
+             * still unwritten slot. */
+            *cfp->sp = rb_ary_new4(len - j, ptr);
+            cfp->sp++;
         }
     }
     else {
         /* normal: ary[num..-1], ary[num-2], ary[num-3], ..., ary[0] # top */
         if (is_splat) {
             if (num > len) {
-                *cfp->sp++ = rb_ary_new();
+                *cfp->sp = rb_ary_new();
             }
             else {
-                *cfp->sp++ = rb_ary_new4(len - num, ptr + num);
+                *cfp->sp = rb_ary_new4(len - num, ptr + num);
             }
+            cfp->sp++;
         }
 
         if (num > len) {
@@ -2185,6 +2198,10 @@ retry:
                     vm_evict_cc(klass, cc_tbl, mid);
                 }
                 goto retry;
+            }
+            else if (UNDEFINED_METHOD_ENTRY_P(ccs->cme)) {
+                // vm_populate_cc would return the empty cc for this too
+                return &rb_vm_empty_cc;
             }
             else {
                 VM_ASSERT(vm_ccs_verify(ccs, mid, klass));
@@ -2713,9 +2730,9 @@ rb_vm_base_ptr(const rb_control_frame_t *cfp)
 
 #include "vm_args.c"
 
-static inline VALUE vm_call_iseq_setup_2(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling, int opt_pc, int param_size, int local_size);
+static inline VALUE vm_call_iseq_setup_2(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling, int opt_pc, unsigned int param_size, unsigned int local_size);
 ALWAYS_INLINE(static VALUE vm_call_iseq_setup_normal(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling, const rb_callable_method_entry_t *me, int opt_pc, int param_size, int local_size));
-static inline VALUE vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling, int opt_pc);
+static inline VALUE vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling, int opt_pc, unsigned int param_size, unsigned int local_size);
 static VALUE vm_call_super_method(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, struct rb_calling_info *calling);
 static VALUE vm_call_method_nome(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling);
 static VALUE vm_call_method_each_type(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling);
@@ -2728,7 +2745,11 @@ vm_call_iseq_setup_tailcall_0start(rb_execution_context_t *ec, rb_control_frame_
 {
     RB_DEBUG_COUNTER_INC(ccf_iseq_setup_tailcall_0start);
 
-    return vm_call_iseq_setup_tailcall(ec, cfp, calling, 0);
+    const struct rb_callcache *cc = calling->cc;
+    const rb_iseq_t *iseq = def_iseq_ptr(vm_cc_cme(cc)->def);
+    unsigned int param = ISEQ_BODY(iseq)->param.size;
+    unsigned int local = ISEQ_BODY(iseq)->local_table_size;
+    return vm_call_iseq_setup_tailcall(ec, cfp, calling, 0, param, local);
 }
 
 static VALUE
@@ -3050,6 +3071,8 @@ vm_call_iseq_setup_tailcall_opt_start(rb_execution_context_t *ec, rb_control_fra
     const int lead_num = ISEQ_BODY(iseq)->param.lead_num;
     const int opt = calling->argc - lead_num;
     const int opt_pc = (int)ISEQ_BODY(iseq)->param.opt_table[opt];
+    unsigned const int param = ISEQ_BODY(iseq)->param.size;
+    unsigned const int local = ISEQ_BODY(iseq)->local_table_size;
 
     RB_DEBUG_COUNTER_INC(ccf_iseq_opt);
 
@@ -3062,7 +3085,7 @@ vm_call_iseq_setup_tailcall_opt_start(rb_execution_context_t *ec, rb_control_fra
     }
 #endif
 
-    return vm_call_iseq_setup_tailcall(ec, cfp, calling, opt_pc);
+    return vm_call_iseq_setup_tailcall(ec, cfp, calling, opt_pc, param, local);
 }
 
 static void
@@ -3152,7 +3175,13 @@ static VALUE
 vm_call_single_noarg_leaf_builtin(rb_execution_context_t *ec, rb_control_frame_t *cfp,
                                     struct rb_calling_info *calling)
 {
-    const struct rb_builtin_function *bf = calling->cc->aux_.bf;
+    const struct rb_callcache *cc = calling->cc;
+    // Pairs with the release store in vm_callee_setup_arg so aux_.bf is visible.
+    vm_call_handler call = (vm_call_handler)(uintptr_t)rbimpl_atomic_ptr_load((void **)&cc->call_, RBIMPL_ATOMIC_ACQUIRE);
+    if (UNLIKELY(call != vm_call_single_noarg_leaf_builtin)) {
+        return call(ec, cfp, calling);
+    }
+    const struct rb_builtin_function *bf = cc->aux_.bf;
     cfp->sp -= (calling->argc + 1);
     rb_insn_func_t func_ptr = (rb_insn_func_t)(uintptr_t)bf->func_ptr;
     return builtin_invoker0(ec, calling->recv, NULL, func_ptr);
@@ -3251,7 +3280,9 @@ vm_callee_setup_arg(rb_execution_context_t *ec, struct rb_calling_info *calling,
                 if ((ISEQ_BODY(iseq)->builtin_attrs & BUILTIN_ATTR_SINGLE_NOARG_LEAF) && ruby_vm_c_events_enabled == 0) {
                     VM_ASSERT(ISEQ_BODY(iseq)->builtin_attrs & BUILTIN_ATTR_LEAF);
                     vm_cc_bf_set(cc, (void *)ISEQ_BODY(iseq)->iseq_encoded[1]);
-                    CC_SET_FASTPATH(cc, vm_call_single_noarg_leaf_builtin, true);
+                    rbimpl_atomic_ptr_store((volatile void **)&cc->call_,
+                                            (void *)(uintptr_t)vm_call_single_noarg_leaf_builtin,
+                                            RBIMPL_ATOMIC_RELEASE);
                 }
                 else {
                     CC_SET_FASTPATH(cc, vm_call_iseq_setup_func(ci, param_size, local_size), true);
@@ -3459,8 +3490,8 @@ vm_call_iseq_setup(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct r
 
     const struct rb_callcache *cc = calling->cc;
     const rb_iseq_t *iseq = def_iseq_ptr(vm_cc_cme(cc)->def);
-    int param_size = ISEQ_BODY(iseq)->param.size;
-    int local_size = ISEQ_BODY(iseq)->local_table_size;
+    unsigned int param_size = ISEQ_BODY(iseq)->param.size;
+    unsigned int local_size = ISEQ_BODY(iseq)->local_table_size;
 
     RUBY_ASSERT(!ISEQ_BODY(iseq)->param.flags.forwardable);
 
@@ -3475,8 +3506,8 @@ vm_call_iseq_fwd_setup(rb_execution_context_t *ec, rb_control_frame_t *cfp, stru
 
     const struct rb_callcache *cc = calling->cc;
     const rb_iseq_t *iseq = def_iseq_ptr(vm_cc_cme(cc)->def);
-    int param_size = ISEQ_BODY(iseq)->param.size;
-    int local_size = ISEQ_BODY(iseq)->local_table_size;
+    unsigned int param_size = ISEQ_BODY(iseq)->param.size;
+    unsigned int local_size = ISEQ_BODY(iseq)->local_table_size;
 
     RUBY_ASSERT(ISEQ_BODY(iseq)->param.flags.forwardable);
 
@@ -3490,7 +3521,7 @@ vm_call_iseq_fwd_setup(rb_execution_context_t *ec, rb_control_frame_t *cfp, stru
 
 static inline VALUE
 vm_call_iseq_setup_2(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling,
-                     int opt_pc, int param_size, int local_size)
+                     int opt_pc, unsigned int param_size, unsigned int local_size)
 {
     const struct rb_callinfo *ci = calling->cd->ci;
     const struct rb_callcache *cc = calling->cc;
@@ -3499,7 +3530,7 @@ vm_call_iseq_setup_2(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct
         return vm_call_iseq_setup_normal(ec, cfp, calling, vm_cc_cme(cc), opt_pc, param_size, local_size);
     }
     else {
-        return vm_call_iseq_setup_tailcall(ec, cfp, calling, opt_pc);
+        return vm_call_iseq_setup_tailcall(ec, cfp, calling, opt_pc, param_size, local_size);
     }
 }
 
@@ -3521,10 +3552,10 @@ vm_call_iseq_setup_normal(rb_execution_context_t *ec, rb_control_frame_t *cfp, s
 }
 
 static inline VALUE
-vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling, int opt_pc)
+vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling,
+                            int opt_pc, unsigned int param_size, unsigned int local_size)
 {
     const struct rb_callcache *cc = calling->cc;
-    unsigned int i;
     VALUE *argv = cfp->sp - calling->argc;
     const rb_callable_method_entry_t *me = vm_cc_cme(cc);
     const rb_iseq_t *iseq = def_iseq_ptr(me->def);
@@ -3554,14 +3585,14 @@ vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp,
     sp++;
 
     /* copy arguments */
-    for (i=0; i < ISEQ_BODY(iseq)->param.size; i++) {
+    for (unsigned int i = 0; i < param_size; i++) {
         *sp++ = src_argv[i];
     }
 
     vm_push_frame(ec, iseq, VM_FRAME_MAGIC_METHOD | VM_ENV_FLAG_LOCAL | finish_flag,
                   calling->recv, calling->block_handler, (VALUE)me,
                   ISEQ_BODY(iseq)->iseq_encoded + opt_pc, sp,
-                  ISEQ_BODY(iseq)->local_table_size - ISEQ_BODY(iseq)->param.size,
+                  local_size - param_size,
                   ISEQ_BODY(iseq)->stack_max);
 
     cfp->sp = sp_orig;
@@ -4302,21 +4333,42 @@ rb_find_defined_class_by_owner(VALUE current_class, VALUE target_owner)
 static const rb_callable_method_entry_t *
 aliased_callable_method_entry(const rb_callable_method_entry_t *me)
 {
-    const rb_method_entry_t *orig_me = me->def->body.alias.original_me;
-    const rb_callable_method_entry_t *cme;
+    const rb_method_entry_t *orig_me =
+        rb_method_alias_original_me(rb_method_entry_def_acquire((const rb_method_entry_t *)me));
+    const rb_callable_method_entry_t *cme = NULL;
 
-    if (orig_me->defined_class == 0) {
-        VALUE defined_class = rb_find_defined_class_by_owner(me->defined_class, orig_me->owner);
-        VM_ASSERT_TYPE(orig_me->owner, T_MODULE);
-        cme = rb_method_entry_complement_defined_class(orig_me, me->called_id, defined_class);
+    if (orig_me->defined_class == 0) { // only true on first resolution
+        // Resolving the alias mutates `me` (and may replace me->def, dropping a
+        // reference to the shared definition), so it has to be serialized. Two
+        // ractors calling the same aliased method would otherwise both release
+        // the same definition which could result in a UAF.
+        RB_VM_LOCKING() {
+            orig_me = me->def->body.alias.original_me;
+            // me is the ALIAS me. It has a def that's different from orig_me->def.
+            if (orig_me->defined_class == 0) {
+                // orig_me is the unresolved me clone that rb_add_alias stored.
+                VALUE defined_class = rb_find_defined_class_by_owner(me->defined_class, orig_me->owner);
+                VM_ASSERT_TYPE(orig_me->owner, T_MODULE);
+                cme = rb_method_entry_complement_defined_class(orig_me, me->called_id, defined_class);
 
-        if (me->def->reference_count == 1) {
-            RB_OBJ_WRITE(me, &me->def->body.alias.original_me, cme);
-        }
-        else {
-            rb_method_definition_t *def =
-                rb_method_definition_create(VM_METHOD_TYPE_ALIAS, me->def->original_id);
-            rb_method_definition_set((rb_method_entry_t *)me, def, (void *)cme);
+                if (me->def->reference_count == 1) {
+                    rbimpl_atomic_ptr_store((volatile void **)&me->def->body.alias.original_me,
+                                            (void *)cme, RBIMPL_ATOMIC_RELEASE);
+                    RB_OBJ_WRITTEN(me, Qundef, cme);
+                }
+                else {
+                    rb_method_definition_t *def =
+                        rb_method_definition_create(VM_METHOD_TYPE_ALIAS, me->def->original_id);
+                    def->body.alias.original_me = (rb_method_entry_t *)cme;
+                    def->original_module = cme->def->original_module;
+                    rb_method_definition_set((rb_method_entry_t *)me, def, NULL);
+                    RB_OBJ_WRITTEN(me, Qundef, cme);
+                    RB_OBJ_WRITTEN(me, Qundef, def->original_module);
+                }
+            }
+            else {
+                cme = (const rb_callable_method_entry_t *)orig_me;
+            }
         }
     }
     else {
@@ -4751,22 +4803,29 @@ rb_vm_refinement_iclass_for_cme(VALUE refinement_iclass, const rb_callable_metho
 static const rb_callable_method_entry_t *
 search_refined_method(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling)
 {
-    ID mid = vm_ci_mid(calling->cd->ci);
-    const rb_cref_t *cref = vm_get_cref(cfp->ep);
+    const struct rb_callinfo *ci = calling->cd->ci;
+    ID mid = vm_ci_mid(ci);
+    // The initialize call of opt_new must behave like Class#new, which does not see the caller's refinements. [Bug #22501]
+    const rb_cref_t *top_cref = (vm_ci_flag(ci) & VM_CALL_IGNORE_REFINEMENTS) ? NULL : vm_get_cref(cfp->ep);
     const struct rb_callcache * const cc = calling->cc;
-    const rb_callable_method_entry_t *cme = vm_cc_cme(cc);
+    const rb_callable_method_entry_t *refined_cme = vm_cc_cme(cc);
+    const rb_callable_method_entry_t *cme;
+    bool skip_current_method = vm_cc_call(cc) == vm_call_super_method;
 
-    for (; cref; cref = CREF_NEXT(cref)) {
-        VALUE refinement = find_refinement(CREF_REFINEMENTS(cref), vm_cc_cme(cc)->owner);
+  retry:
+    cme = refined_cme;
+
+    for (const rb_cref_t *cref = top_cref; cref; cref = CREF_NEXT(cref)) {
+        VALUE refinement = find_refinement(CREF_REFINEMENTS(cref), refined_cme->owner);
         if (NIL_P(refinement)) continue;
 
-        refinement = refinement_iclass_for_cme(refinement, vm_cc_cme(cc));
+        refinement = refinement_iclass_for_cme(refinement, refined_cme);
 
         const rb_callable_method_entry_t *const ref_me =
             rb_callable_method_entry(refinement, mid);
 
         if (ref_me) {
-            if (vm_cc_call(cc) == vm_call_super_method) {
+            if (skip_current_method) {
                 const rb_control_frame_t *top_cfp = current_method_entry(ec, cfp);
                 const rb_callable_method_entry_t *top_me = rb_vm_frame_method_entry(top_cfp);
                 if (top_me && rb_method_definition_eq(ref_me->def, top_me->def)) {
@@ -4787,12 +4846,19 @@ search_refined_method(rb_execution_context_t *ec, rb_control_frame_t *cfp, struc
         }
     }
 
-    if (vm_cc_cme(cc)->def->body.refined.orig_me) {
-        return refined_method_callable_without_refinement(vm_cc_cme(cc));
+    if (refined_cme->def->body.refined.orig_me) {
+        return refined_method_callable_without_refinement(refined_cme);
     }
     else {
-        VALUE klass = RCLASS_SUPER(vm_cc_cme(cc)->defined_class);
-        const rb_callable_method_entry_t *cme = klass ? rb_callable_method_entry(klass, mid) : NULL;
+        VALUE klass = RCLASS_SUPER(refined_cme->defined_class);
+        cme = klass ? rb_callable_method_entry(klass, mid) : NULL;
+        if (cme && cme->def->type == VM_METHOD_TYPE_REFINED) {
+            // Resolve it here; a second pass of vm_call_refined would cache
+            // the result for this entry's iclass.
+            refined_cme = cme;
+            skip_current_method = false;
+            goto retry;
+        }
         return cme;
     }
 }
@@ -5292,10 +5358,12 @@ vm_search_super_method(const rb_control_frame_t *reg_cfp, struct rb_call_data *c
     if (!klass) {
         /* bound instance method of module */
         cc = vm_cc_new(Qundef, NULL, vm_call_method_missing, cc_type_super);
+        vm_cc_method_missing_reason_set(cc, ci_missing_reason(cd->ci));
         RB_OBJ_WRITE(iseq, &cd->cc, cc);
     }
     else {
         cc = vm_search_method_fastpath(reg_cfp, cd, klass);
+        VM_ASSERT(cc != &rb_vm_uncached_cc);
         const rb_callable_method_entry_t *cached_cme = vm_cc_cme(cc);
 
         // define_method can cache for different method id
@@ -5353,7 +5421,7 @@ static VALUE
 vm_yield_with_cfunc(rb_execution_context_t *ec,
                     const struct rb_captured_block *captured,
                     VALUE self, int argc, const VALUE *argv, int kw_splat, VALUE block_handler,
-                    const rb_callable_method_entry_t *me)
+                    const rb_callable_method_entry_t *me, int stack_argc)
 {
     int is_lambda = FALSE; /* TODO */
     VALUE val, arg, blockarg;
@@ -5377,12 +5445,16 @@ vm_yield_with_cfunc(rb_execution_context_t *ec,
         frame_flag |= VM_FRAME_FLAG_CFRAME_KW;
     }
 
+    rb_control_frame_t *cfp = ec->cfp;
     vm_push_frame(ec, (const rb_iseq_t *)captured->code.ifunc,
                   frame_flag,
                   self,
                   VM_GUARDED_PREV_EP(captured->ep),
                   (VALUE)me,
-                  0, ec->cfp->sp, 0, 0);
+                  0, cfp->sp, 0, 0);
+    /* The new frame keeps the arguments live. Pop them from the caller
+     * before the callback can exit via break. */
+    cfp->sp -= stack_argc;
     val = (*ifunc->func)(arg, (VALUE)ifunc->data, argc, argv, blockarg);
     rb_vm_pop_frame(ec);
 
@@ -5392,7 +5464,7 @@ vm_yield_with_cfunc(rb_execution_context_t *ec,
 VALUE
 rb_vm_yield_with_cfunc(rb_execution_context_t *ec, const struct rb_captured_block *captured, int argc, const VALUE *argv)
 {
-    return vm_yield_with_cfunc(ec, captured, captured->self, argc, argv, 0, VM_BLOCK_HANDLER_NONE, NULL);
+    return vm_yield_with_cfunc(ec, captured, captured->self, argc, argv, 0, VM_BLOCK_HANDLER_NONE, NULL, 0);
 }
 
 static VALUE
@@ -5642,14 +5714,11 @@ vm_invoke_ifunc_block(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp,
                       struct rb_calling_info *calling, const struct rb_callinfo *ci,
                       MAYBE_UNUSED(bool is_lambda), VALUE block_handler)
 {
-    VALUE val;
-    int argc;
     const struct rb_captured_block *captured = VM_BH_TO_IFUNC_BLOCK(block_handler);
-    CALLER_SETUP_ARG(ec->cfp, calling, ci, ALLOW_HEAP_ARGV_KEEP_KWSPLAT);
-    argc = calling->argc;
-    val = vm_yield_with_cfunc(ec, captured, captured->self, CALLING_ARGC(calling), calling->heap_argv ? RARRAY_CONST_PTR(calling->heap_argv) : STACK_ADDR_FROM_TOP(argc), calling->kw_splat, calling->block_handler, NULL);
-    POPN(argc); /* TODO: should put before C/yield? */
-    return val;
+    CALLER_SETUP_ARG(reg_cfp, calling, ci, ALLOW_HEAP_ARGV_KEEP_KWSPLAT);
+    const VALUE *argv = calling->heap_argv ? RARRAY_CONST_PTR(calling->heap_argv) : STACK_ADDR_FROM_TOP(calling->argc);
+    return vm_yield_with_cfunc(ec, captured, captured->self, CALLING_ARGC(calling), argv,
+                               calling->kw_splat, calling->block_handler, NULL, calling->argc);
 }
 
 static inline VALUE
@@ -5761,7 +5830,7 @@ vm_once_exec(VALUE iseq)
 
 struct vm_once_wait_arg {
     rb_vm_t *vm;
-    union iseq_inline_storage_entry *is;
+    struct rb_imemo_once_storage *storage;
 };
 
 static void
@@ -5780,7 +5849,7 @@ vm_once_wait_no_gvl(void *ptr)
     rb_thread_t *running_th;
 
     rb_native_mutex_lock(&vm->once_lock);
-    running_th = rbimpl_atomic_ptr_load((void **)&arg->is->once.running_thread, RBIMPL_ATOMIC_ACQUIRE);
+    running_th = rbimpl_atomic_ptr_load((void **)&arg->storage->running_thread, RBIMPL_ATOMIC_ACQUIRE);
     if (running_th != NULL && running_th != RUNNING_THREAD_ONCE_DONE) {
         rb_native_cond_wait(&vm->once_cond, &vm->once_lock);
     }
@@ -5797,8 +5866,8 @@ vm_once_wait_ubf(void *ptr)
 static VALUE
 vm_once_clear(VALUE data)
 {
-    union iseq_inline_storage_entry *is = (union iseq_inline_storage_entry *)data;
-    rbimpl_atomic_ptr_store((volatile void **)&is->once.running_thread, NULL, RBIMPL_ATOMIC_RELEASE);
+    struct rb_imemo_once_storage *storage = (struct rb_imemo_once_storage *)data;
+    rbimpl_atomic_ptr_store((volatile void **)&storage->running_thread, NULL, RBIMPL_ATOMIC_RELEASE);
     vm_once_broadcast(GET_VM());
     return Qnil;
 }
@@ -6808,13 +6877,14 @@ vm_track_constant_cache(ID id, void *ic)
 }
 
 static void
-vm_ic_track_const_chain(rb_control_frame_t *cfp, IC ic, const ID *segments)
+vm_ic_track_const_chain(rb_control_frame_t *cfp, IC ic, const rb_const_path_t const_path)
 {
     RB_VM_LOCKING() {
-        for (int i = 0; segments[i]; i++) {
-            ID id = segments[i];
-            if (id == idNULL) continue;
-            vm_track_constant_cache(id, ic);
+        size_t i = 0;
+        ID segment;
+        while (((segment = const_path_aref(const_path, i)))) {
+            vm_track_constant_cache(segment, ic);
+            i++;
         }
     }
 }
@@ -6849,7 +6919,7 @@ rb_vm_ic_hit_p(IC ic, const VALUE *reg_ep)
 }
 
 static void
-vm_ic_update(const rb_execution_context_t *ec, const rb_iseq_t *iseq, IC ic, VALUE val, const VALUE *reg_ep, const VALUE *pc)
+vm_ic_update(const rb_execution_context_t *ec, const rb_iseq_t *iseq, IC ic, VALUE val, const VALUE *reg_ep)
 {
     if (ruby_vm_const_missing_count > 0) {
         ruby_vm_const_missing_count = 0;
@@ -6867,16 +6937,29 @@ vm_ic_update(const rb_execution_context_t *ec, const rb_iseq_t *iseq, IC ic, VAL
         ice->flags |= IMEMO_CONST_CACHE_SHAREABLE;
     }
     RB_OBJ_WRITE(iseq, &ic->entry, ice);
-    RUBY_ASSERT(pc >= ISEQ_BODY(iseq)->iseq_encoded);
-    unsigned pos = (unsigned)(pc - ISEQ_BODY(iseq)->iseq_encoded);
-    rb_yjit_constant_ic_update(iseq, ic, pos);
+
+#if USE_YJIT
+    if (rb_yjit_enabled_p && ISEQ_BODY(iseq)->jit_payload) {
+        // Multiple `opt_getconstant_path` instructions may share the same IC,
+        // we must call `rb_yjit_constant_ic_update` for each of them.
+        const VALUE *encoded = ISEQ_BODY(iseq)->iseq_encoded;
+        unsigned int size = ISEQ_BODY(iseq)->iseq_size;
+        for (unsigned int pos = 0; pos < size;) {
+            int insn = rb_vm_insn_decode(encoded[pos]);
+            if (insn == BIN(opt_getconstant_path) && (IC)encoded[pos + 1] == ic) {
+                rb_yjit_constant_ic_update(iseq, ic, pos);
+            }
+            pos += insn_len(insn);
+        }
+    }
+#endif
 }
 
 VALUE
 rb_vm_opt_getconstant_path(rb_execution_context_t *ec, rb_control_frame_t *const reg_cfp, IC ic)
 {
     VALUE val;
-    const ID *segments = ic->segments;
+    const rb_const_path_t const_path = ic->const_path;
     struct iseq_inline_constant_cache_entry *ice = ic->entry;
 
     if (ice && vm_ic_hit_p(ice, GET_EP())) {
@@ -6886,15 +6969,13 @@ rb_vm_opt_getconstant_path(rb_execution_context_t *ec, rb_control_frame_t *const
         // shareable constant (which invalidates ICs asynchronously), so the
         // cached-but-still-shareable value may legitimately differ from a
         // freshly recomputed chain. Only assert equality when single-ractor.
-        VM_ASSERT(val == vm_get_ev_const_chain(ec, segments) || rb_multi_ractor_p());
+        VM_ASSERT(val == vm_get_ev_const_chain(ec, const_path) || rb_multi_ractor_p());
     }
     else {
         ruby_vm_constant_cache_misses++;
-        val = vm_get_ev_const_chain(ec, segments);
-        vm_ic_track_const_chain(GET_CFP(), ic, segments);
-        // Undo the PC increment to get the address to this instruction
-        // INSN_ATTR(width) == 2
-        vm_ic_update(ec, CFP_ISEQ(GET_CFP()), ic, val, GET_EP(), CFP_PC(GET_CFP()) - 2);
+        val = vm_get_ev_const_chain(ec, const_path);
+        vm_ic_track_const_chain(GET_CFP(), ic, const_path);
+        vm_ic_update(ec, CFP_ISEQ(GET_CFP()), ic, val, GET_EP());
     }
     return val;
 }
@@ -6903,31 +6984,33 @@ rb_vm_opt_getconstant_path(rb_execution_context_t *ec, rb_control_frame_t *const
 // Otherwise, return false.
 // Used for ZJIT. Keep in sync with `vm_once_dispatch` below.
 bool
-rb_vm_once_done_value(ISE is, VALUE *result)
+rb_vm_once_done_value(VALUE once_storage, VALUE *result)
 {
-    rb_thread_t *running_th = rbimpl_atomic_ptr_load((void**)&is->once.running_thread, RBIMPL_ATOMIC_ACQUIRE);
+    struct rb_imemo_once_storage *storage = (struct rb_imemo_once_storage *)once_storage;
+    rb_thread_t *running_th = rbimpl_atomic_ptr_load((void **)&storage->running_thread, RBIMPL_ATOMIC_ACQUIRE);
     if (running_th == RUNNING_THREAD_ONCE_DONE) {
-        *result = is->once.value;
+        *result = storage->value;
         return true;
     }
     return false;
 }
 
 static VALUE
-vm_once_dispatch(rb_execution_context_t *ec, ISEQ iseq, ISE is)
+vm_once_dispatch(rb_execution_context_t *ec, ISEQ iseq, VALUE once_storage)
 {
+    struct rb_imemo_once_storage *storage = (struct rb_imemo_once_storage *)once_storage;
     rb_thread_t *th = rb_ec_thread_ptr(ec);
     rb_thread_t *running_th;
 
   again:
-    running_th = rbimpl_atomic_ptr_load((void**)&is->once.running_thread, RBIMPL_ATOMIC_ACQUIRE);
+    running_th = rbimpl_atomic_ptr_load((void **)&storage->running_thread, RBIMPL_ATOMIC_ACQUIRE);
     if (running_th == RUNNING_THREAD_ONCE_DONE) {
-        return is->once.value;
+        return storage->value;
     }
     else if (running_th == NULL) {
         VALUE val = Qundef;
         enum ruby_tag_type state;
-        if (rbimpl_atomic_ptr_cas((void**)&is->once.running_thread, running_th, th, RBIMPL_ATOMIC_RELEASE, RBIMPL_ATOMIC_RELAXED) != running_th) {
+        if (rbimpl_atomic_ptr_cas((void **)&storage->running_thread, running_th, th, RBIMPL_ATOMIC_RELEASE, RBIMPL_ATOMIC_RELAXED) != running_th) {
             goto again;
         }
         EC_PUSH_TAG(ec);
@@ -6936,7 +7019,7 @@ vm_once_dispatch(rb_execution_context_t *ec, ISEQ iseq, ISE is)
         }
         EC_POP_TAG();
         if (state != TAG_NONE) {
-            vm_once_clear((VALUE)is);
+            vm_once_clear((VALUE)storage);
             EC_JUMP_TAG(ec, state);
         }
 
@@ -6945,9 +7028,9 @@ vm_once_dispatch(rb_execution_context_t *ec, ISEQ iseq, ISE is)
             RB_OBJ_SET_SHAREABLE(val);
         }
 
-        RB_OBJ_WRITE(CFP_ISEQ(ec->cfp), &is->once.value, val);
+        RB_OBJ_WRITE((VALUE)storage, &storage->value, val);
 
-        rbimpl_atomic_ptr_store((volatile void**)&is->once.running_thread, RUNNING_THREAD_ONCE_DONE, RBIMPL_ATOMIC_RELEASE); /* success */
+        rbimpl_atomic_ptr_store((volatile void**)&storage->running_thread, RUNNING_THREAD_ONCE_DONE, RBIMPL_ATOMIC_RELEASE); /* success */
         vm_once_broadcast(rb_ec_vm_ptr(ec));
         return val;
     }
@@ -6957,7 +7040,7 @@ vm_once_dispatch(rb_execution_context_t *ec, ISEQ iseq, ISE is)
     }
     else {
         /* wait for the winner to finish */
-        struct vm_once_wait_arg arg = { .vm = rb_ec_vm_ptr(ec), .is = is };
+        struct vm_once_wait_arg arg = { .vm = rb_ec_vm_ptr(ec), .storage = storage };
         rb_nogvl(vm_once_wait_no_gvl, &arg, vm_once_wait_ubf, arg.vm,
                  RB_NOGVL_UBF_ASYNC_SAFE | RB_NOGVL_INTR_FAIL);
         RUBY_VM_CHECK_INTS(ec);
@@ -7504,8 +7587,6 @@ vm_opt_regexpmatch2(VALUE recv, VALUE obj)
 #undef EQ_UNREDEFINED_P
 #undef OP_UNREDEFINED_P
 
-rb_event_flag_t rb_iseq_event_flags(const rb_iseq_t *iseq, size_t pos);
-
 NOINLINE(static void vm_trace(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp));
 
 static inline void
@@ -7572,7 +7653,7 @@ vm_trace(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp)
     else {
         const rb_iseq_t *iseq = CFP_ISEQ(reg_cfp);
         size_t pos = pc - ISEQ_BODY(iseq)->iseq_encoded;
-        rb_event_flag_t pc_events = rb_iseq_event_flags(iseq, pos);
+        rb_iseq_events_t pc_events = rb_iseq_events(iseq, pos);
         unsigned int local_hooks_cnt = iseq->aux.exec.local_hooks_cnt;
         rb_hook_list_t *local_hooks = NULL;
         if (RB_UNLIKELY(local_hooks_cnt > 0)) {

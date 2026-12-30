@@ -1824,8 +1824,8 @@ w32_cmdvector(const WCHAR *cmd, char ***vec, UINT cp, rb_encoding *enc)
                         slashes = 0;
                         break;
                     }
-                    memcpy(p - ((slashes + 1) >> 1), p + (~slashes & 1),
-                           sizeof(WCHAR) * (base + len - p));
+                    memmove(p - ((slashes + 1) >> 1), p + (~slashes & 1),
+                            sizeof(WCHAR) * (base + len - p));
                     len -= ((slashes + 1) >> 1) + (~slashes & 1);
                     p -= (slashes + 1) >> 1;
                     if (!(slashes & 1)) {
@@ -3583,8 +3583,14 @@ overlapped_socket_io(BOOL input, int fd, char *buf, int len, int flags,
                     r = recvfrom(s, buf, len, flags, addr, addrlen);
                 else
                     r = recv(s, buf, len, flags);
-                if (r == SOCKET_ERROR)
-                    errno = map_errno(WSAGetLastError());
+                if (r == SOCKET_ERROR) {
+                    DWORD err = WSAGetLastError();
+                    /* the datagram was truncated to fill the buffer */
+                    if (err == WSAEMSGSIZE)
+                        r = len;
+                    else
+                        errno = map_errno(err);
+                }
             }
             else {
                 if (addr && addrlen)
@@ -3700,6 +3706,18 @@ typedef struct {
     } while (0)
 
 /* License: Ruby's */
+/* WSARecvMsg and WSASendMsg accept only SOCK_DGRAM and SOCK_RAW sockets. */
+static BOOL
+is_stream_socket(SOCKET s)
+{
+    int type;
+    int len = sizeof(type);
+
+    return getsockopt(s, SOL_SOCKET, SO_TYPE, (char *)&type, &len) == 0 &&
+        type == SOCK_STREAM;
+}
+
+/* License: Ruby's */
 int
 recvmsg(int fd, struct msghdr *msg, int flags)
 {
@@ -3710,10 +3728,12 @@ recvmsg(int fd, struct msghdr *msg, int flags)
     int mode = 0;
     DWORD len;
     int ret;
+    BOOL stream;
 
     s = TO_SOCKET(fd);
+    stream = is_stream_socket(s);
 
-    if (!pWSARecvMsg) {
+    if (!stream && !pWSARecvMsg) {
         static const GUID guid = WSAID_WSARECVMSG;
         pWSARecvMsg = (WSARecvMsg_t)get_wsa_extension_function(s, guid);
         if (!pWSARecvMsg)
@@ -3726,9 +3746,22 @@ recvmsg(int fd, struct msghdr *msg, int flags)
     socklist_lookup(s, &mode);
     if (GET_FLAGS(mode) & O_NONBLOCK) {
         RUBY_CRITICAL {
-            if ((ret = pWSARecvMsg(s, &wsamsg, &len, NULL, NULL)) == SOCKET_ERROR) {
-                errno = map_errno(WSAGetLastError());
-                len = -1;
+            if (stream)
+                ret = WSARecv(s, wsamsg.lpBuffers, wsamsg.dwBufferCount, &len, &wsamsg.dwFlags, NULL, NULL);
+            else
+                ret = pWSARecvMsg(s, &wsamsg, &len, NULL, NULL);
+            if (ret == SOCKET_ERROR) {
+                DWORD err = WSAGetLastError();
+                if (err == WSAEMSGSIZE) {
+                    DWORD i;
+                    for (len = 0, i = 0; i < wsamsg.dwBufferCount; ++i)
+                        len += wsamsg.lpBuffers[i].len;
+                    ret = 0;
+                }
+                else {
+                    errno = map_errno(err);
+                    len = -1;
+                }
             }
         }
     }
@@ -3738,7 +3771,10 @@ recvmsg(int fd, struct msghdr *msg, int flags)
         memset(&wol, 0, sizeof(wol));
         RUBY_CRITICAL {
             wol.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
-            ret = pWSARecvMsg(s, &wsamsg, &size, &wol, NULL);
+            if (stream)
+                ret = WSARecv(s, wsamsg.lpBuffers, wsamsg.dwBufferCount, &size, &wsamsg.dwFlags, &wol, NULL);
+            else
+                ret = pWSARecvMsg(s, &wsamsg, &size, &wol, NULL);
         }
 
         ret = finish_overlapped_socket(TRUE, s, &wol, ret, &len, size);
@@ -3748,7 +3784,7 @@ recvmsg(int fd, struct msghdr *msg, int flags)
 
     /* WSAMSG to msghdr */
     msg->msg_name = wsamsg.name;
-    msg->msg_namelen = wsamsg.namelen;
+    msg->msg_namelen = stream ? 0 : wsamsg.namelen;
     msg->msg_flags = wsamsg.dwFlags;
 
     return len;
@@ -3765,10 +3801,12 @@ sendmsg(int fd, const struct msghdr *msg, int flags)
     int mode = 0;
     DWORD len;
     int ret;
+    BOOL stream;
 
     s = TO_SOCKET(fd);
+    stream = is_stream_socket(s);
 
-    if (!pWSASendMsg) {
+    if (!stream && !pWSASendMsg) {
         static const GUID guid = WSAID_WSASENDMSG;
         pWSASendMsg = (WSASendMsg_t)get_wsa_extension_function(s, guid);
         if (!pWSASendMsg)
@@ -3780,7 +3818,11 @@ sendmsg(int fd, const struct msghdr *msg, int flags)
     socklist_lookup(s, &mode);
     if (GET_FLAGS(mode) & O_NONBLOCK) {
         RUBY_CRITICAL {
-            if ((ret = pWSASendMsg(s, &wsamsg, flags, &len, NULL, NULL)) == SOCKET_ERROR) {
+            if (stream)
+                ret = WSASend(s, wsamsg.lpBuffers, wsamsg.dwBufferCount, &len, flags, NULL, NULL);
+            else
+                ret = pWSASendMsg(s, &wsamsg, flags, &len, NULL, NULL);
+            if (ret == SOCKET_ERROR) {
                 errno = map_errno(WSAGetLastError());
                 len = -1;
             }
@@ -3792,7 +3834,10 @@ sendmsg(int fd, const struct msghdr *msg, int flags)
         memset(&wol, 0, sizeof(wol));
         RUBY_CRITICAL {
             wol.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
-            ret = pWSASendMsg(s, &wsamsg, flags, &size, &wol, NULL);
+            if (stream)
+                ret = WSASend(s, wsamsg.lpBuffers, wsamsg.dwBufferCount, &size, flags, &wol, NULL);
+            else
+                ret = pWSASendMsg(s, &wsamsg, flags, &size, &wol, NULL);
         }
 
         finish_overlapped_socket(FALSE, s, &wol, ret, &len, size);
@@ -4292,25 +4337,55 @@ str2guid(const char *str, GUID *guid)
     } NET_LUID;
 #endif
 
+/* License: Ruby's */
+/* GetAdaptersAddresses() gives the prefix length where getifaddrs() is
+ * expected to give a netmask, so spell the same thing the other way. */
+static struct sockaddr *
+ifaddr_netmask(const struct sockaddr *addr, ULONG prefix_length)
+{
+    switch (addr->sa_family) {
+      case AF_INET: {
+        struct sockaddr_in *mask;
+        if (prefix_length > 32) return NULL;
+        mask = ruby_xcalloc(1, sizeof(*mask));
+        mask->sin_family = AF_INET;
+        mask->sin_addr.s_addr =
+            prefix_length ? htonl(~(uint32_t)0 << (32 - prefix_length)) : 0;
+        return (struct sockaddr *)mask;
+      }
+      case AF_INET6: {
+        struct sockaddr_in6 *mask;
+        if (prefix_length > 128) return NULL;
+        mask = ruby_xcalloc(1, sizeof(*mask));
+        mask->sin6_family = AF_INET6;
+        for (ULONG i = 0; i < prefix_length; i++) {
+            mask->sin6_addr.s6_addr[i / 8] |= 0x80 >> (i % 8);
+        }
+        return (struct sockaddr *)mask;
+      }
+    }
+    return NULL;
+}
+
 int
 getifaddrs(struct ifaddrs **ifap)
 {
-    ULONG size = 0;
-    ULONG ret;
+    /* Use the initial buffer size recommended for GetAdaptersAddresses. */
+    ULONG size = 15000;
     IP_ADAPTER_ADDRESSES *root, *addr;
     struct ifaddrs *prev;
 
-    ret = GetAdaptersAddresses(AF_UNSPEC, 0, NULL, NULL, &size);
-    if (ret != ERROR_BUFFER_OVERFLOW) {
-        errno = map_errno(ret);
-        return -1;
-    }
-    root = ruby_xmalloc(size);
-    ret = GetAdaptersAddresses(AF_UNSPEC, 0, NULL, root, &size);
-    if (ret != ERROR_SUCCESS) {
-        errno = map_errno(ret);
+    for (int attempt = 1; ; attempt++) {
+        ULONG capacity = size;
+        root = ruby_xmalloc(capacity);
+        ULONG ret = GetAdaptersAddresses(AF_UNSPEC, 0, NULL, root, &size);
+        if (ret == ERROR_SUCCESS) break;
+
         ruby_xfree(root);
-        return -1;
+        if (ret != ERROR_BUFFER_OVERFLOW || size <= capacity || attempt == 3) {
+            errno = ret == ERROR_BUFFER_OVERFLOW ? ENOBUFS : map_errno(ret);
+            return -1;
+        }
     }
 
     for (prev = NULL, addr = root; addr; addr = addr->Next) {
@@ -4356,6 +4431,8 @@ getifaddrs(struct ifaddrs **ifap)
                     ifa->ifa_addr = ruby_xmalloc(cur->Address.iSockaddrLength);
                     memcpy(ifa->ifa_addr, cur->Address.lpSockaddr,
                            cur->Address.iSockaddrLength);
+                    ifa->ifa_netmask = ifaddr_netmask(ifa->ifa_addr,
+                                                      cur->OnLinkPrefixLength);
                     added = 1;
                 }
             }
@@ -4375,6 +4452,7 @@ freeifaddrs(struct ifaddrs *ifp)
     while (ifp) {
         struct ifaddrs *next = ifp->ifa_next;
         ruby_xfree(ifp->ifa_addr);
+        ruby_xfree(ifp->ifa_netmask);
         ruby_xfree(ifp->ifa_name);
         ruby_xfree(ifp);
         ifp = next;
@@ -7741,21 +7819,43 @@ timespec_to_filetime(const struct timespec *ts, FILETIME *ft)
 {
     ULARGE_INTEGER tmp;
 
+    /* FILETIME must be in [0, INT64_MAX]: SetFileTime() rejects larger
+     * values, and the multiplication below wraps around before that. */
+    if (ts->tv_sec < -(time_t)filetime_diff_secs ||
+        (ULONGLONG)ts->tv_sec + filetime_diff_secs > INT64_MAX / filetime_unit) {
+        errno = EINVAL;
+        return -1;
+    }
     tmp.QuadPart = unix_to_filetime((ULONGLONG)ts->tv_sec);
     tmp.QuadPart += ts->tv_nsec / 100;
+    if (tmp.QuadPart > INT64_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
     ft->dwLowDateTime = tmp.LowPart;
     ft->dwHighDateTime = tmp.HighPart;
     return 0;
 }
 
 /* License: Ruby's */
+static DWORD
+set_file_times(HANDLE file, const FILETIME *atime, const FILETIME *mtime)
+{
+    DWORD error = SetFileTime(file, NULL, atime, mtime) ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(file);
+    return error;
+}
+
+/* License: Ruby's */
 static int
 wutimensat(int dirfd, const WCHAR *path, const struct timespec *times, int flags)
 {
-    HANDLE hFile;
+    HANDLE file;
     FILETIME atime, mtime;
     struct stati128 stat;
-    int ret = 0;
+    DWORD error;
+    size_t len;
+    bool checked_path, invalid_times;
 
     /* TODO: When path is absolute, dirfd should be ignored. */
     if (dirfd != AT_FDCWD) {
@@ -7768,44 +7868,46 @@ wutimensat(int dirfd, const WCHAR *path, const struct timespec *times, int flags
         return -1;
     }
 
-    if (wstati128(path, &stat, FALSE)) {
+    invalid_times = times && (timespec_to_filetime(&times[0], &atime) ||
+                              timespec_to_filetime(&times[1], &mtime));
+    len = wcslen(path);
+    /* Preserve stat's path checks and its precedence over EINVAL. */
+    checked_path = invalid_times || !len || wcschr(L"/\\\"", path[len - 1]) ||
+                   wcsstr(path, L"...");
+    if (checked_path && wstati128(path, &stat, FALSE)) return -1;
+    if (invalid_times) {
+        errno = EINVAL;
         return -1;
     }
-
-    if (times) {
-        if (timespec_to_filetime(&times[0], &atime)) {
-            return -1;
-        }
-        if (timespec_to_filetime(&times[1], &mtime)) {
-            return -1;
-        }
-    }
-    else {
+    if (!times) {
         GetSystemTimePreciseAsFileTime(&atime);
         mtime = atime;
     }
 
-    RUBY_CRITICAL {
-        const DWORD attr = GetFileAttributesW(path);
-        if (attr != (DWORD)-1 && (attr & FILE_ATTRIBUTE_READONLY))
-            SetFileAttributesW(path, attr & ~FILE_ATTRIBUTE_READONLY);
-        hFile = open_special(path, GENERIC_WRITE, 0);
-        if (hFile == INVALID_HANDLE_VALUE) {
-            errno = map_errno(GetLastError());
-            ret = -1;
-        }
-        else {
-            if (!SetFileTime(hFile, NULL, &atime, &mtime)) {
-                errno = map_errno(GetLastError());
-                ret = -1;
-            }
-            CloseHandle(hFile);
-        }
-        if (attr != (DWORD)-1 && (attr & FILE_ATTRIBUTE_READONLY))
-            SetFileAttributesW(path, attr);
+    file = open_special(path, FILE_WRITE_ATTRIBUTES, 0);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        if (!checked_path && wstati128(path, &stat, FALSE)) return -1;
+    }
+    else {
+        error = set_file_times(file, &atime, &mtime);
     }
 
-    return ret;
+    if (error == ERROR_ACCESS_DENIED) {
+        RUBY_CRITICAL {
+            DWORD attr = GetFileAttributesW(path);
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY) &&
+                SetFileAttributesW(path, attr & ~FILE_ATTRIBUTE_READONLY)) {
+                file = open_special(path, FILE_WRITE_ATTRIBUTES, 0);
+                error = file == INVALID_HANDLE_VALUE ? GetLastError() : set_file_times(file, &atime, &mtime);
+                SetFileAttributesW(path, attr);
+            }
+        }
+    }
+
+    if (error == ERROR_SUCCESS) return 0;
+    errno = map_errno(error);
+    return -1;
 }
 
 /* License: Ruby's */

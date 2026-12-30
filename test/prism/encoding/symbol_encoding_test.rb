@@ -6,13 +6,57 @@ require_relative "../test_helper"
 
 module Ruby::Prism
   class SymbolEncodingTest < TestCase
-    each_encoding do |encoding, _|
+    each_encoding do |encoding|
       define_method(:"test_symbols_#{encoding.name}") do
         assert_symbols(encoding)
       end
 
       define_method(:"test_escapes_#{encoding.name}") do
         assert_escapes(encoding)
+      end
+    end
+
+    def test_label_encoding_before_unicode_character_literal
+      self.class.each_encoding([Encoding::IBM850, Encoding::ASCII_8BIT]) do |encoding|
+        byte = "\x8A".b.force_encoding(encoding)
+        next unless byte.valid_encoding?
+
+        result = Ruby::Prism.parse("{'#{byte}':?\\u3042, ascii:?\\u3042}", encoding: encoding)
+        assert_predicate result, :success?, encoding.name
+
+        quoted, bare = result.statement.elements
+        assert_equal byte, quoted.key.unescaped
+        refute_predicate quoted.key, :forced_utf8_encoding?
+        assert_predicate bare.key, :forced_us_ascii_encoding?
+        assert_predicate quoted.value, :forced_utf8_encoding?
+      end
+    end
+
+    def test_invalid_static_symbol_array_elements
+      ["%I[\\xC0]", "%I[valid \\xC0]", "%I[\\xC0 valid]", "%I[\\xC0\\xAF]"].each do |expression|
+        source = "# encoding: UTF-8\nif false\n#{expression}\nend"
+        result = Ruby::Prism.parse(source)
+
+        assert_equal [:invalid_symbol], result.errors.map(&:type), expression
+        assert_match(/\\xC0/, result.errors.first.location.slice)
+      end
+    end
+
+    def test_invalid_bytes_in_dynamic_symbol_array_elements
+      ['%I[\xC0#{x}]', '%I[#{x}\xC0]'].each do |expression|
+        assert_predicate Ruby::Prism.parse("# encoding: UTF-8\n#{expression}"), :success?
+      end
+    end
+
+    def test_symbol_array_element_encodings
+      ["binary", "us-ascii"].each do |encoding|
+        result = Ruby::Prism.parse("# encoding: #{encoding}\n%I[\\xC0 \\u3042 ascii]")
+        assert_predicate result, :success?
+        binary, utf8, ascii = result.statement.elements
+        assert_equal [0xC0], binary.unescaped.bytes
+        assert_equal encoding == "us-ascii", binary.forced_binary_encoding?
+        assert_predicate utf8, :forced_utf8_encoding?
+        assert_predicate ascii, :forced_us_ascii_encoding?
       end
     end
 
@@ -85,6 +129,8 @@ module Ruby::Prism
           rescue SyntaxError => error
             if error.message.include?("UTF-8 mixed within")
               error.message[/UTF-8 mixed within .+? source/]
+            elsif error.message.include?("invalid symbol")
+              "invalid symbol"
             else
               raise
             end
@@ -96,6 +142,8 @@ module Ruby::Prism
           rescue SyntaxError => error
             if error.message.include?("mixed")
               error.message.split("\n", 2).first
+            elsif error.message.include?("invalid symbol")
+              "invalid symbol"
             else
               raise
             end
